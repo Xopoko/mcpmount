@@ -7,8 +7,8 @@ This fork adds a native Windows adapter built on [WinFsp](https://winfsp.dev/). 
 | Piece | Linux | Windows |
 | --- | --- | --- |
 | Filesystem adapter | `mcpfs-fusefs`, `mcpfs-virtiofs` | `mcpfs-winfsp` (crate `winfsp/`) |
-| Tool file | Bash script that calls the helper | `tools\<name>.exe`: the same shim image served under every tool name |
-| Tool invocation | `ioctl` APPEND / RUN / NEXT on the opened script | `DeviceIoControl` DESCRIBE / APPEND / RUN / WAIT / NEXT on the shim's own file handle |
+| Tool file | Bash script that calls the helper | `tools\<name>.exe`: a link to the installed shim under each published name |
+| Tool invocation | `ioctl` APPEND / RUN / NEXT on the opened script | `DeviceIoControl` DESCRIBE / APPEND / RUN / WAIT / NEXT on the opened link |
 | Helper / shim | `mcpfs` helper, or the adapter binary itself | `mcpfs.exe` (root crate), located next to `mcpfs-winfsp.exe` |
 | Names | POSIX naming | POSIX naming plus Windows escaping |
 
@@ -22,16 +22,16 @@ mcpfs-winfsp mount M: --server docs https://developers.openai.com/mcp --server l
 ```
 
 - The mountpoint is a free drive letter (`M:`) or a directory path on a local NTFS volume that does not exist yet and whose parent exists. WinFsp creates and removes the directory.
-- The mount is read-only and runs in the foreground. Ctrl+C, closing the console, or running `mcpfs-winfsp unmount PID` in the same Windows session requests an orderly unmount and closes the MCP sessions. The adapter prints its PID when the mount is ready. If Windows forcibly terminates the process, WinFsp removes the mount, and the adapter cannot run MCP session shutdown.
+- The mount is read-only and runs in the foreground. Ctrl+C, closing the console, or running `mcpfs-winfsp unmount PID` in the same Windows session requests an orderly unmount. The stop pipe accepts requests from the mounting user. The client checks the server PID and waits for acknowledgement. Shutdown cancels discovery or running calls, allows up to one second for tool handles to close, and closes MCP sessions. The adapter writes its PID to stderr when the mount is ready. A write failure goes through the same cleanup. WinFsp removes the volume if the daemon is forcibly terminated.
 - Arguments after the mountpoint are the same as on Linux and are parsed by the shared `parse_mount`. `--request-timeout SECONDS` sets the per-request timeout for `resources/read` and `tools/call` on every adapter. The default is 5 seconds. Put the flag before the positional mount arguments or among the mount options before a stdio command. In the named form it can also go between the mountpoint and the first `--server`. A timeout result is returned at the deadline, with up to two seconds of background waiting for the cancellation notification.
-- The security descriptor grants the mounting user read and execute access and SYSTEM read access.
+- The security descriptor grants the mounting user read and execute access and SYSTEM read access. An OWNER RIGHTS entry keeps opens with `MAXIMUM_ALLOWED` read-only.
 - Stdio servers are resolved on Windows through `PATH` and `PATHEXT`, so `npx`, `uvx` and other `.cmd` launchers work. `PATHEXT` also applies to an explicit path without an extension. Batch launcher paths preserve literal percent signs. Child processes start without a console window.
 
 ## Layout and names
 
 The layout matches Linux: `search`, `tools\`, `resources\`, `skills\`, per-server directories in named mounts. Windows-specific differences:
 
-- Every tool is `<name>.exe`. The root and per-server search commands are `search.exe`. Git Bash, PowerShell and cmd find `tools\foo.exe` when called as `tools/foo` or `tools\foo`.
+- Every tool is `<name>.exe`. The root and per-server search commands are `search.exe`. Use `tools\foo.exe` in cmd.exe, `.\tools\foo.exe` in PowerShell, and `./tools/foo.exe` in Git Bash.
 - Merged-view collisions use `<server>~<name>` instead of `<server>:<name>`. A literal `~` in a source name is already percent-encoded, so the form cannot clash with a real name.
 - On top of the POSIX encoding, each published component also percent-encodes `< > : " \ | ? *`, control bytes, and a trailing dot or space. If the part before the first dot is a reserved device name (`CON`, `PRN`, `AUX`, `NUL`, `COM0`–`COM9`, `LPT0`–`LPT9`, the superscript-digit variants, `CONIN$`, `CONOUT$`), the first character is encoded too, case-insensitively. For example, `nul.txt` becomes `%6Eul.txt`.
 - The volume preserves case and matches names case-insensitively. A skill's `SKILL.md` manifest keeps its standard spelling. For other case collisions the first sibling in sorted order keeps its name. The others percent-encode their uppercase ASCII letters. Non-ASCII UTF-8 bytes are already escaped by the POSIX rules. If the spelling still collides, the first ASCII letter is escaped, with hash shortening as the final fallback.
@@ -42,14 +42,14 @@ The layout matches Linux: `search`, `tools\`, `resources\`, `skills\`, per-serve
 ## Files
 
 - Directories have the `DIRECTORY` attribute. Files have `READONLY`. `IndexNumber` is the VFS inode. Mutation callbacks return `STATUS_MEDIA_WRITE_PROTECTED`. Windows can reject requests earlier through the volume ACL.
-- Opening a resource or skill file for data access (`FILE_READ_DATA`, `FILE_EXECUTE`) fetches its bytes like a Linux open, and the handle keeps its own snapshot. An open that asks only for attributes or security (`ls -l`, `dir`, `Get-Item`) must not contact the MCP server. It reports the listed or last observed size.
-- Every resource and skill handle reads its own snapshot. Tool images share one immutable copy of the shim in memory. Windows can map and execute the images using image sections.
+- Opening a resource or skill file for data access (`FILE_READ_DATA`, `FILE_EXECUTE`) fetches its bytes and learns the size before returning. Each data handle reads its own snapshot. Metadata opens report the listed or last observed size. Resource and skill files carry `OFFLINE` and `RECALL_ON_DATA_ACCESS` so Git Bash metadata commands can skip reading them to guess file types.
+- Tool and search entries are read-only reparse links. Windows maps the installed `mcpfs.exe` from its disk, so the shim can report a failed call after the MCPFS volume disappears. The shim suppresses Windows hard-error and crash dialogs.
 - File-info caching is off (`FileInfoTimeout = 0`), so sizes learned on open are visible immediately. WinFsp also disables ordinary Windows file-data caching for the whole volume when this timeout is zero.
 - Blocking resource opens and `WAIT` each have six slots on a 16-thread dispatcher, leaving threads for listings and metadata. A resource open that finds all its slots busy returns `STATUS_DEVICE_BUSY`. The mount allows 8192 open data handles, 256 MiB of resource snapshots, and 64 MiB of buffered tool arguments and results in total.
 
 ## Tool invocation ABI
 
-The shim opens its own image with `GENERIC_READ` (`GetModuleFileNameW`), and the adapter identifies the tool by the open's `(ino, fh)`. Control codes are `CTL_CODE(0x8D4D, function, METHOD_BUFFERED, FILE_READ_DATA)`:
+The shim opens the published path with `GENERIC_READ` and `FILE_FLAG_OPEN_REPARSE_POINT`. The adapter identifies the tool by the open's `(ino, fh)`. Control codes are `CTL_CODE(0x8D4D, function, METHOD_BUFFERED, FILE_READ_DATA)`:
 
 | Name | Function | Input | Output |
 | --- | --- | --- | --- |
@@ -63,12 +63,14 @@ The shim opens its own image with `GENERIC_READ` (`GetModuleFileNameW`), and the
 - Final statuses match Linux RUN: `1` JSON success, `2` tool or RPC error (JSON diagnostics), `3` verbatim text (a JSON string).
 - RUN seals up to 8 MiB of arguments and returns after scheduling the work. Four background slots per mount parse and validate the JSON before the MCP call. Invalid input yields status `2` and a diagnostic that remains available when the shared byte budget is full.
 - WAIT before RUN returns `NotReady`. While the call is running, WAIT blocks for at most 250 ms if a wait slot is free. If all slots are busy, WAIT returns `0` at once and the shim sleeps briefly before asking again.
-- Closing the handle wakes a pending WAIT and releases its buffers. An argument buffer already being parsed is released when parsing finishes. A close before dispatch can suppress the call. After the SDK queues a request, mcpfs sends a best-effort MCP cancellation. On Windows stdio the cancellation follows the request on the wire. The server may finish a call it already received. One RUN is allowed per open, as on Linux.
-- The descriptor is versioned UTF-8 JSON: `version` (1), `kind` (`tool` or `search`), `name` (MCP tool name), `command` (published file name), `help` (the same text Linux puts in the script header), `default_stdin` (`{}` or `-`), `options` (field name → value type, as in the bash `set_value_type` table) and `fallback`. If a merged alias has a different file name, its descriptor carries that alias name. For `search`, the descriptor contains `version`, `kind`, `command`, and an `index` of rows with `namespace`, `path`, and `searchable`.
+- Shutdown wakes pending WAITs immediately. Windows may defer Close until an outstanding WAIT completes within its 250 ms bound. Close releases buffers and requests best-effort MCP cancellation for a call already queued by the SDK. An argument buffer already being parsed is released when parsing finishes. On Windows stdio the cancellation follows the request on the wire. One RUN is allowed per open, as on Linux.
+- The descriptor is versioned UTF-8 JSON: `version` (1), `kind` (`tool` or `search`), `name` (MCP tool name), `command` (published file name), `help` (with the published command in SYNOPSIS), `default_stdin` (`{}` or `-`), `options` (field name → value type, as in the bash `set_value_type` table) and `fallback`. For `search`, the descriptor contains `version`, `kind`, `command`, and an `index` of rows with `namespace`, `path`, and `searchable`.
 
 ## Shim behaviour
 
 `mcpfs.exe` running under any tool name follows the Linux tool script. `--help` prints the help text. `--name VALUE` and `--name=VALUE` are typed by the descriptor table, and boolean flags may omit the value. `--pretty[=true|false]` and `--` work as on Linux, and one positional JSON object or JSON on stdin is accepted. When stdin is a console and the descriptor says `-`, the shim prompts for a JSON object and uses Ctrl-Z followed by Enter on a native console, or Ctrl-D on a Unix-style terminal. Output formatting and exit codes are the Linux helper's, via the shared `write_result`. Under `search.exe` it runs the Linux search command over the descriptor's index. A native console receives UTF-16 output through `WriteConsoleW` with its existing code page. Redirected output contains raw UTF-8 bytes.
+
+With the test server, use `.\tools\do_stuff.exe '{"foo":17}'` in PowerShell 7 or `.\tools\do_stuff.exe '{\"foo\":17}'` in Windows PowerShell 5.1.
 
 ## Build and test
 

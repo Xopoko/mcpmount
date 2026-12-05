@@ -13,6 +13,7 @@ mod tree;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::OsStr;
+use std::io::{self, Write};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -33,6 +34,10 @@ pub const ROOT: u64 = tree::ROOT;
 pub const MAX_TOOL_INPUT: usize = 8 * 1024 * 1024;
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_OBSERVED_MIME_BYTES: usize = 1024 * 1024;
+
+fn report(args: std::fmt::Arguments<'_>) {
+    let _ = writeln!(io::stderr().lock(), "mcpfs: {args}");
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FsError {
@@ -262,6 +267,28 @@ impl Vfs {
         options: MountOptions,
         limits: Option<OpenLimits>,
     ) -> anyhow::Result<(Arc<Self>, Sessions)> {
+        Self::connect_inner(servers, options, limits, std::future::pending())
+            .await
+            .map(|mounted| mounted.expect("startup has no external stop signal"))
+    }
+
+    /// Cancel Windows discovery and shut down any sessions that have connected.
+    #[cfg(windows)]
+    pub async fn connect_cancellable(
+        servers: Vec<Server>,
+        options: MountOptions,
+        limits: Option<OpenLimits>,
+        stop: impl Future<Output = ()>,
+    ) -> anyhow::Result<Option<(Arc<Self>, Sessions)>> {
+        Self::connect_inner(servers, options, limits, stop).await
+    }
+
+    async fn connect_inner(
+        servers: Vec<Server>,
+        options: MountOptions,
+        limits: Option<OpenLimits>,
+        stop: impl Future<Output = ()>,
+    ) -> anyhow::Result<Option<(Arc<Self>, Sessions)>> {
         let open_budget = if let Some(limits) = limits {
             anyhow::ensure!(
                 limits.handles <= Semaphore::MAX_PERMITS
@@ -279,8 +306,11 @@ impl Vfs {
             !options.request_timeout.is_zero(),
             "request timeout must be positive"
         );
-        let (tree, sessions) =
-            session::start_servers(servers, options.naming, options.tools).await?;
+        let Some((tree, sessions)) =
+            session::start_servers(servers, options.naming, options.tools, stop).await?
+        else {
+            return Ok(None);
+        };
         let backends = sessions
             .0
             .iter()
@@ -298,7 +328,7 @@ impl Vfs {
             next: AtomicU64::new(1),
             mounted: SystemTime::now(),
         };
-        Ok((Arc::new(vfs), sessions))
+        Ok(Some((Arc::new(vfs), sessions)))
     }
 
     fn node(&self, ino: u64) -> Result<&Node, FsError> {
@@ -416,7 +446,7 @@ impl Vfs {
                     .read(&backend.client, resource, self.request_timeout)
                     .await
                     .map_err(|e| {
-                        eprintln!("mcpfs: resources/read: {e:#}");
+                        report(format_args!("resources/read: {e:#}"));
                         FsError::Io
                     })?;
                 (data.bytes, Some((data.mime, data.digest, data.fetched)))

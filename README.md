@@ -28,22 +28,43 @@ Use a free drive letter or a new directory inside an existing directory on NTFS.
 /m/tools/list_api_endpoints --help
 ```
 
-Use `CreateNoWindow` in PowerShell to run the mount in the background without opening a console window.
+Use `CreateNoWindow` in PowerShell to run the mount in the background without opening a console window. This example uses the bundled test server and Python 3.11. Run it from the repository root with `M:` free.
 
 ```powershell
 $start = [Diagnostics.ProcessStartInfo]::new()
 $start.FileName = (Resolve-Path '.\target\release\mcpfs-winfsp.exe').Path
-$start.Arguments = 'mount https://developers.openai.com/mcp M:'
+$start.Arguments = 'mount stdio:// M: -- py -3.11 -X utf8 tests\mcp_server.py'
 $start.UseShellExecute = $false
 $start.CreateNoWindow = $true
 $mount = [Diagnostics.Process]::Start($start)
 
-# To stop the mount:
-& $start.FileName unmount $mount.Id
-$mount.WaitForExit()
+try {
+    $ready = [Diagnostics.Stopwatch]::StartNew()
+    while (-not (Test-Path -LiteralPath 'M:\search.exe')) {
+        if ($mount.HasExited) { throw "Mount exited with code $($mount.ExitCode)" }
+        if ($ready.Elapsed.TotalSeconds -ge 30) { throw 'Mount readiness timed out' }
+        Start-Sleep -Milliseconds 100
+    }
+
+    # Run tools here while the mount is ready.
+    & $start.FileName unmount $mount.Id
+    if ($LASTEXITCODE -ne 0) { throw "Unmount failed with code $LASTEXITCODE" }
+    if (-not $mount.WaitForExit(10000)) { throw 'Mount shutdown timed out' }
+    if ($mount.ExitCode -ne 0) { throw "Mount exited with code $($mount.ExitCode)" }
+} finally {
+    if (-not $mount.HasExited) {
+        $mount.Kill()
+        [void]$mount.WaitForExit(5000)
+    }
+    $mount.Dispose()
+}
 ```
 
 Tools and search use `.exe` files. Names are case-insensitive, Windows-reserved names and characters are escaped, and merged names use `~` between the server and the name. Extended-attribute metadata is unavailable on Windows. Run a tool with `--help` for its arguments. [Windows naming, mount options, and limits](docs/windows.md)
+
+In cmd.exe use `tools\foo.exe`. In Git Bash use `./tools/foo.exe`. Codex CLI 0.174 discovered and ran mounted tools from `pwsh` in a local test with the default Windows sandbox settings.
+
+For positional JSON, PowerShell 7 accepts `'{"foo":17}'`. Windows PowerShell 5.1 needs the inner quotes escaped when passing the argument to a native executable, as in `& 'M:\tools\do_stuff.exe' '{\"foo\":17}'` with the test server.
 
 ## Build
 

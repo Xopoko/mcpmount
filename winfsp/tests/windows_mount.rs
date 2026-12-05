@@ -6,16 +6,18 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
-use windows_sys::Win32::Storage::FileSystem::{FILE_READ_ATTRIBUTES, GetLogicalDrives};
+use windows_sys::Win32::Storage::FileSystem::{FILE_READ_ATTRIBUTES, GetLogicalDrives, WRITE_DAC};
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 const ADAPTER: &str = env!("CARGO_BIN_EXE_mcpfs-winfsp");
 const BASH: &str = r"C:\Program Files\Git\bin\bash.exe";
+static VOLUME_TEST: Mutex<()> = Mutex::new(());
 
 fn command(program: impl AsRef<Path>) -> Command {
     let mut command = Command::new(program.as_ref());
@@ -277,6 +279,89 @@ fn check_files(root: &Path, work: &Path) -> Result<()> {
     let new_file = root.join("cannot-write.txt");
     assert!(fs::write(&new_file, "read-only").is_err());
     assert!(!new_file.exists());
+    const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+    let mut handle = OpenOptions::new()
+        .access_mode(MAXIMUM_ALLOWED)
+        .open(&resource)?;
+    let mut bytes = String::new();
+    handle.read_to_string(&mut bytes)?;
+    assert_eq!(bytes, "foo://a/b/c\n");
+    assert!(
+        OpenOptions::new()
+            .access_mode(WRITE_DAC)
+            .open(&resource)
+            .is_err()
+    );
+    assert!(OpenOptions::new().write(true).open(&resource).is_err());
+    let tool = root.join("tools/lookup.exe");
+    assert!(
+        OpenOptions::new()
+            .access_mode(WRITE_DAC)
+            .open(&tool)
+            .is_err()
+    );
+    assert!(OpenOptions::new().write(true).open(&tool).is_err());
+    assert_eq!(
+        json_output(
+            &command("cmd.exe")
+                .current_dir(root)
+                .args([r"/d", "/c", r"tools\lookup.exe", "--foo", "4"])
+                .output()?
+        )?,
+        json!({"foo":4})
+    );
+    Ok(())
+}
+
+fn check_listings(root: &Path, work: &Path) -> Result<()> {
+    let request_count = || -> Result<usize> {
+        Ok(fs::read_to_string(work.join("requests.log"))?
+            .lines()
+            .filter(|line| *line == "resources/read")
+            .count())
+    };
+    let before = request_count()?;
+    for script in [
+        "ls -l resources/cache/fixture/zero",
+        "ls -lR resources skills",
+        "stat resources/cache/fixture/zero",
+        "find resources skills -type f",
+    ] {
+        stdout(&bash(root, script)?)?;
+        assert_eq!(before, request_count()?, "{script}");
+    }
+    stdout(&powershell(
+        root,
+        "Get-ChildItem -Recurse resources,skills | Out-Null",
+    )?)?;
+    assert_eq!(before, request_count()?);
+
+    assert_eq!(
+        stdout(&bash(root, "cat resources/foo/a/b/~value")?)?,
+        "foo://a/b\n"
+    );
+    for (number, template) in [
+        (0, "[Console]::Write((Get-Content -Raw {path}))"),
+        (
+            1,
+            "[Console]::Write([Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes((Resolve-Path {path}).Path)))",
+        ),
+        (
+            2,
+            "py -3.11 -X utf8 -c 'import sys; sys.stdout.buffer.write(open(sys.argv[1], bytes([114, 98]).decode()).read())' (Resolve-Path {path}).Path",
+        ),
+    ] {
+        let entry = format!("entry_{number:04}_{}", "x".repeat(72));
+        let resource = format!("resources/foo/wide/{entry}");
+        assert_eq!(root.join(&resource).metadata()?.len(), 0);
+        let script = template.replace("{path}", &resource);
+        assert_eq!(
+            stdout(&powershell(root, &script)?)?,
+            format!("foo://wide/{entry}\n"),
+            "{script}"
+        );
+    }
+    assert!(request_count()? > before);
     Ok(())
 }
 
@@ -309,8 +394,151 @@ fn check_timeout(root: &Path, work: &Path, extended: bool) -> Result<()> {
 }
 
 #[test]
+#[ignore = "requires a WinFsp installation"]
+fn mounted_tool_exits_on_volume_loss() -> Result<()> {
+    let _guard = VOLUME_TEST
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let fixture = repo.join("tests/mcp_server.py");
+    let work = tempfile::tempdir()?;
+    for (root, forced) in [
+        (free_drive()?, false),
+        (free_drive()?, true),
+        (work.path().join("graceful"), false),
+        (work.path().join("forced"), true),
+    ] {
+        let session = tempfile::tempdir_in(work.path())?;
+        let mut mount = RunningMount::start(&root, session.path(), Some("30"), &fixture)?;
+        let mut invocation = command(root.join("tools/do_stuff.exe"))
+            .args(["--foo", "40"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let result = (|| {
+            eventually(Duration::from_secs(10), || {
+                Ok(session.path().join("started").exists())
+            })?;
+            if forced {
+                mount.child.kill()?;
+                mount.child.wait()?;
+            } else {
+                mount.stop()?;
+            }
+            eventually(Duration::from_secs(8), || {
+                Ok(invocation.try_wait()?.is_some())
+            })
+        })();
+        if result.is_err() {
+            let _ = invocation.kill();
+        }
+        let output = invocation.wait_with_output()?;
+        result
+            .with_context(|| format!("tool output: {}", String::from_utf8_lossy(&output.stderr)))?;
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "volume {root:?}, forced={forced}, stderr={}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let diagnostic = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            diagnostic.starts_with("mcpfs: ") && diagnostic.contains("mounted tool"),
+            "{diagnostic}"
+        );
+        eventually(Duration::from_secs(5), || Ok(!root.exists()))?;
+    }
+    Ok(())
+}
+
+fn free_drive() -> Result<PathBuf> {
+    // The returned mask has one bit per drive letter (bit 0 = A).
+    let drives = unsafe { GetLogicalDrives() };
+    ensure!(drives != 0, "could not query the drive letters");
+    let letter = ('M'..='Z')
+        .find(|letter| drives & (1 << (*letter as u8 - b'A')) == 0)
+        .context("no free drive letter M: through Z:")?;
+    Ok(PathBuf::from(format!("{letter}:\\")))
+}
+
+#[test]
+#[ignore = "requires a WinFsp installation"]
+fn shutdown_during_discovery_and_on_broken_stderr() -> Result<()> {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let fixture = repo.join("tests/mcp_server.py");
+    for stop_during_discovery in [true, false] {
+        let session = tempfile::tempdir()?;
+        let root = session.path().join("mount");
+        let started = session.path().join("discovering");
+        let exited = session.path().join("server-exit");
+        let mut launch = command(ADAPTER);
+        launch
+            .args(["mount", "stdio://"])
+            .arg(&root)
+            .args(["--", "py", "-3.11", "-X", "utf8"])
+            .arg(&fixture)
+            .arg("--exit-marker")
+            .arg(&exited);
+        if stop_during_discovery {
+            launch.arg("--hold-discovery").arg(&started);
+        }
+        let child = launch
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let mut mount = RunningMount {
+            child,
+            log: session.path().join("mount.log"),
+        };
+        if stop_during_discovery {
+            eventually(Duration::from_secs(8), || Ok(started.exists()))?;
+            let stop = Instant::now();
+            mount.stop()?;
+            assert!(stop.elapsed() < Duration::from_secs(2));
+        } else {
+            drop(mount.child.stderr.take());
+            eventually(Duration::from_secs(8), || {
+                Ok(mount.child.try_wait()?.is_some())
+            })?;
+            assert_eq!(mount.child.wait()?.code(), Some(1));
+        }
+        assert!(exited.exists(), "MCP server did not see session shutdown");
+        assert!(!root.exists(), "mount remained published after shutdown");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "checks Windows process identity on the live stop channel"]
+fn unmount_rejects_an_endpoint_owned_by_a_different_pid() -> Result<()> {
+    use tokio::net::windows::named_pipe::ServerOptions;
+    use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+
+    let pid = std::process::id();
+    let mut session = 0;
+    assert_ne!(unsafe { ProcessIdToSessionId(pid, &mut session) }, 0);
+    let wrong_pid = pid + 1;
+    let path = format!(r"\\.\pipe\mcpfs-winfsp-stop-{session}-{wrong_pid}");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let _peer =
+        runtime.block_on(async { ServerOptions::new().first_pipe_instance(true).create(path) })?;
+    let response = command(ADAPTER)
+        .args(["unmount", &wrong_pid.to_string()])
+        .output()?;
+    assert_eq!(response.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&response.stderr).contains("does not belong"));
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires a WinFsp installation and a free drive letter"]
 fn mounted_filesystem() -> Result<()> {
+    let _guard = VOLUME_TEST
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let adapter = Path::new(ADAPTER);
     let shim = adapter.with_file_name("mcpfs.exe");
@@ -332,18 +560,13 @@ fn mounted_filesystem() -> Result<()> {
     let fixture = repo.join("tests/mcp_server.py");
     let work = tempfile::tempdir()?;
     let directory = work.path().join("directory mount");
-    // The returned mask has one bit per drive letter (bit 0 = A).
-    let drives = unsafe { GetLogicalDrives() };
-    ensure!(drives != 0, "could not query the drive letters");
-    let letter = ('M'..='Z')
-        .find(|letter| drives & (1 << (*letter as u8 - b'A')) == 0)
-        .context("no free drive letter M: through Z:")?;
-    let drive = PathBuf::from(format!("{letter}:\\"));
+    let drive = free_drive()?;
     for (root, timeout) in [(&drive, None), (&directory, Some("30"))] {
         let session = tempfile::tempdir_in(work.path())?;
         let mut mount = RunningMount::start(root, session.path(), timeout, &fixture)?;
         check_files(root, session.path())
             .with_context(|| format!("checking files at {}", root.display()))?;
+        check_listings(root, session.path())?;
         check_timeout(root, session.path(), timeout.is_some())?;
         check_shells(root).with_context(|| format!("checking shells at {}", root.display()))?;
         if root == &drive {

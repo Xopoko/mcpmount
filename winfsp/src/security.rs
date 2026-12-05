@@ -13,7 +13,19 @@ use winfsp::{U16CStr, U16CString};
 
 pub fn for_current_user() -> Result<Vec<u8>> {
     let sid = current_sid().context("getting the mounting user's SID")?;
-    let sddl = U16CString::from_str(format!("O:{sid}G:{sid}D:P(A;;FRFX;;;{sid})(A;;FR;;;SY)"))?;
+    // OWNER RIGHTS replaces the owner's implicit WRITE_DAC permission.
+    descriptor(format!(
+        "O:{sid}G:{sid}D:P(A;;FRFX;;;OW)(A;;FRFX;;;{sid})(A;;FR;;;SY)"
+    ))
+}
+
+pub fn for_stop_pipe() -> Result<Vec<u8>> {
+    let sid = current_sid().context("getting the mounting user's SID")?;
+    descriptor(format!("D:P(A;;GRGW;;;{sid})"))
+}
+
+fn descriptor(sddl: String) -> Result<Vec<u8>> {
+    let sddl = U16CString::from_str(sddl)?;
     let (mut descriptor, mut len) = (null_mut(), 0);
     // Windows allocates a self-relative descriptor on success.
     unsafe {

@@ -35,7 +35,7 @@ use crate::tree::{
     DESCRIPTION, Entry, FRONTMATTER, Kind, MIME, NAME, Paths, Resource, Tree, add_resource,
     add_skill_file,
 };
-use crate::{ToolOutput, ToolStatus};
+use crate::{ToolOutput, ToolStatus, report};
 
 const SKILLS: &str = "io.modelcontextprotocol/skills";
 const WATCH_DEBOUNCE: Duration = Duration::from_millis(250);
@@ -187,7 +187,7 @@ async fn watch_stream(
                                 Ok(Some(_)) => {}
                                 Ok(None) => break false,
                                 Err(error) => {
-                                    eprintln!("mcpfs: resource subscription: {error:#}");
+                                    report(format_args!("resource subscription: {error:#}"));
                                     break false;
                                 }
                             }
@@ -203,9 +203,9 @@ async fn watch_stream(
                     return false;
                 }
             }
-            Ok(Err(error)) => eprintln!("mcpfs: resource subscription: {error:#}"),
+            Ok(Err(error)) => report(format_args!("resource subscription: {error:#}")),
             Err(error) => {
-                eprintln!("mcpfs: resource subscription: {error:#}");
+                report(format_args!("resource subscription: {error:#}"));
                 return false;
             }
         }
@@ -243,7 +243,7 @@ async fn watch_legacy(client: Client, cache: Cache, mut reads: ReadInterests) {
             cache.invalidate(&uri);
             if !matches!(result, Ok(ServerResult::EmptyResult(_))) {
                 // Don't reuse a slot unless the server released it.
-                eprintln!("mcpfs: resource unsubscribe failed: {result:?}");
+                report(format_args!("resource unsubscribe failed: {result:?}"));
                 return;
             }
             active.remove(&uri);
@@ -267,12 +267,12 @@ async fn watch_legacy(client: Client, cache: Cache, mut reads: ReadInterests) {
                 }
                 Err(error @ ServiceError::Timeout { .. }) => {
                     // A timed-out request may have succeeded on the peer.
-                    eprintln!("mcpfs: resource subscription: {error:#}");
+                    report(format_args!("resource subscription: {error:#}"));
                     return;
                 }
                 result => {
                     let error = result.err().unwrap_or(ServiceError::UnexpectedResponse);
-                    eprintln!("mcpfs: resource subscription: {error:#}");
+                    report(format_args!("resource subscription: {error:#}"));
                     retry_at.insert(uri, Instant::now() + cache::TTL);
                 }
             }

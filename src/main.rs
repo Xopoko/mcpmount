@@ -19,11 +19,18 @@ fn main() -> ExitCode {
 
 #[cfg(windows)]
 fn main() -> ExitCode {
+    use std::io::Write;
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        GetErrorMode, SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode,
+    };
+
+    // Keep an unattended invocation from presenting hard-error or WER dialogs.
+    unsafe { SetErrorMode(GetErrorMode() | SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX) };
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     match shim::run(&args) {
         Ok(code) => code,
         Err(error) => {
-            eprintln!("mcpfs: {error:#}");
+            let _ = writeln!(std::io::stderr().lock(), "mcpfs: {error:#}");
             ExitCode::FAILURE
         }
     }

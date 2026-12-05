@@ -262,7 +262,8 @@ pub(crate) async fn start_servers(
     servers: Vec<Server>,
     naming: NamingPolicy,
     tools: ToolForm,
-) -> Result<(tree::Tree, Sessions)> {
+    stop: impl Future<Output = ()>,
+) -> Result<Option<(tree::Tree, Sessions)>> {
     ensure!(!servers.is_empty(), "at least one MCP server is required");
     ensure!(
         servers.len() == 1 || servers.iter().all(|server| server.name.is_some()),
@@ -296,7 +297,19 @@ pub(crate) async fn start_servers(
     let mut started = Vec::new();
     let mut failure = None;
     let mut incomplete = Vec::new();
-    while let Some(result) = pending.join_next().await {
+    let mut stop_requested = false;
+    tokio::pin!(stop);
+    loop {
+        let result = tokio::select! {
+            biased;
+            _ = &mut stop, if !stop_requested => {
+                stop_requested = true;
+                cancel.send_replace(());
+                continue;
+            }
+            result = pending.join_next() => result,
+        };
+        let Some(result) = result else { break };
         let error = match result {
             Ok((index, Ok(server))) => {
                 started.push((index, server));
@@ -313,10 +326,13 @@ pub(crate) async fn start_servers(
             cancel.send_replace(());
         }
     }
-    if let Some(error) = failure {
+    if stop_requested || failure.is_some() {
         incomplete.extend(started.into_iter().map(|(_, (_, _, service))| service));
-        let _ = stop_servers(incomplete).await;
-        return Err(error);
+        let stopped = stop_servers(incomplete).await;
+        if stop_requested {
+            return stopped.map(|()| None);
+        }
+        return Err(failure.unwrap());
     }
     // The merged tree records each backend by its position in the services slice.
     started.sort_unstable_by_key(|(index, _)| *index);
@@ -343,7 +359,7 @@ pub(crate) async fn start_servers(
             for service in &services {
                 mcp::watch_resources(service);
             }
-            Ok((tree, Sessions(services)))
+            Ok(Some((tree, Sessions(services))))
         }
         Err(error) => {
             let _ = stop_servers(services).await;
@@ -376,7 +392,12 @@ mod tests {
         let (_, servers, _) = parse_mount(&args).unwrap();
         let error = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            start_servers(servers, NamingPolicy::Posix, ToolForm::Bash("mcpfs".into())),
+            start_servers(
+                servers,
+                NamingPolicy::Posix,
+                ToolForm::Bash("mcpfs".into()),
+                std::future::pending(),
+            ),
         )
         .await
         .expect("failure should cancel the unresponsive peer")

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::{Arc, Mutex, Weak};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mcpfs_ioctl::windows::{ControlError, OpenControl};
 use mcpfs_ioctl::{ByteBudget, ProtocolError};
@@ -13,13 +13,16 @@ use windows::Win32::Foundation::{
     STATUS_END_OF_FILE, STATUS_FILE_IS_A_DIRECTORY, STATUS_FILE_TOO_LARGE,
     STATUS_INVALID_DEVICE_REQUEST, STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER,
     STATUS_IO_DEVICE_ERROR, STATUS_MEDIA_WRITE_PROTECTED, STATUS_NONEXISTENT_EA_ENTRY,
-    STATUS_NOT_A_DIRECTORY, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND,
-    STATUS_TOO_MANY_OPENED_FILES,
+    STATUS_NOT_A_DIRECTORY, STATUS_NOT_A_REPARSE_POINT, STATUS_OBJECT_NAME_NOT_FOUND,
+    STATUS_OBJECT_PATH_NOT_FOUND, STATUS_TOO_MANY_OPENED_FILES,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    DELETE, FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY, FILE_EXECUTE,
-    FILE_READ_DATA, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, WRITE_DAC, WRITE_OWNER,
+    DELETE, FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_OFFLINE,
+    FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_EXECUTE, FILE_READ_DATA, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, WRITE_DAC,
+    WRITE_OWNER,
 };
+use windows_sys::Win32::System::SystemServices::IO_REPARSE_TAG_SYMLINK;
 use winfsp::filesystem::{
     DirInfo, DirMarker, FileInfo, FileSecurity, FileSystemContext, ModificationDescriptor,
     OpenFileInfo, VolumeInfo, WideNameInfo,
@@ -58,6 +61,7 @@ pub fn volume_params() -> VolumeParams {
         .case_preserved_names(true)
         .unicode_on_disk(true)
         .persistent_acls(true)
+        .reparse_points(true)
         .device_control(true)
         .sector_size(SECTOR_SIZE)
         .sectors_per_allocation_unit(SECTORS_PER_UNIT)
@@ -72,6 +76,48 @@ pub struct OpenFile {
     control: Option<Arc<OpenControl>>,
 }
 
+#[derive(Default)]
+pub struct Controls {
+    state: Mutex<ControlState>,
+    closed: Condvar,
+}
+
+#[derive(Default)]
+struct ControlState {
+    stopping: bool,
+    handles: HashMap<u64, Weak<OpenControl>>,
+}
+
+impl Controls {
+    fn insert(&self, fh: u64, control: &Arc<OpenControl>) -> Result<()> {
+        let mut state = self.state.lock().unwrap();
+        if state.stopping {
+            return Err(STATUS_CANCELLED.into());
+        }
+        state.handles.insert(fh, Arc::downgrade(control));
+        Ok(())
+    }
+
+    fn remove(&self, fh: u64) {
+        if self.state.lock().unwrap().handles.remove(&fh).is_some() {
+            self.closed.notify_all();
+        }
+    }
+
+    pub fn drain(&self, timeout: Duration) {
+        let mut state = self.state.lock().unwrap();
+        state.stopping = true;
+        for control in state.handles.values().filter_map(Weak::upgrade) {
+            control.close();
+        }
+        drop(
+            self.closed
+                .wait_timeout_while(state, timeout, |state| !state.handles.is_empty())
+                .unwrap(),
+        );
+    }
+}
+
 pub struct Mount {
     vfs: Arc<Vfs>,
     runtime: Handle,
@@ -82,7 +128,8 @@ pub struct Mount {
     budget: ByteBudget,
     closing: watch::Receiver<bool>,
     shutdown: &'static Shutdown,
-    controls: Mutex<HashMap<u64, Weak<OpenControl>>>,
+    controls: Arc<Controls>,
+    shim_link: Vec<u8>,
 }
 
 impl Mount {
@@ -92,6 +139,8 @@ impl Mount {
         security: Vec<u8>,
         closing: watch::Receiver<bool>,
         shutdown: &'static Shutdown,
+        controls: Arc<Controls>,
+        shim_link: Vec<u8>,
     ) -> Self {
         Self {
             vfs,
@@ -103,7 +152,8 @@ impl Mount {
             budget: ByteBudget::with_byte_limit(CONTROL_BYTES),
             closing,
             shutdown,
-            controls: Mutex::default(),
+            controls,
+            shim_link,
         }
     }
 
@@ -171,14 +221,26 @@ impl Mount {
     }
 
     fn file_info(&self, ino: u64, fh: Option<u64>) -> Result<FileInfo> {
-        Ok(file_info(self.vfs.attr(ino, fh).map_err(fs_error)?))
+        let mut info = file_info(self.vfs.attr(ino, fh).map_err(fs_error)?);
+        match self.vfs.inode_kind(ino).map_err(fs_error)? {
+            InodeKind::Tool | InodeKind::Search => {
+                info.file_attributes |= FILE_ATTRIBUTE_REPARSE_POINT;
+                info.reparse_tag = IO_REPARSE_TAG_SYMLINK;
+            }
+            InodeKind::Resource | InodeKind::SkillFile => {
+                info.file_attributes |=
+                    FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
+            }
+            InodeKind::Directory => {}
+        }
+        Ok(info)
     }
 
     fn release(&self, open: OpenFile) {
         if let Some(fh) = open.fh {
             if let Some(control) = open.control {
                 control.close();
-                self.controls.lock().unwrap().remove(&fh);
+                self.controls.remove(fh);
             }
             self.vfs.release(open.ino, fh);
         }
@@ -188,15 +250,7 @@ impl Mount {
 impl Drop for Mount {
     fn drop(&mut self) {
         // A dismount can discard still-open kernel handles without a Close callback.
-        for control in self
-            .controls
-            .get_mut()
-            .unwrap()
-            .values()
-            .filter_map(Weak::upgrade)
-        {
-            control.close();
-        }
+        self.controls.drain(Duration::ZERO);
         self.vfs.clear_handles();
     }
 }
@@ -208,8 +262,11 @@ impl FileSystemContext for Mount {
         &self,
         name: &U16CStr,
         output: Option<&mut [c_void]>,
-        _: impl FnOnce(&U16CStr) -> Option<FileSecurity>,
+        resolve_reparse: impl FnOnce(&U16CStr) -> Option<FileSecurity>,
     ) -> Result<FileSecurity> {
+        if let Some(security) = resolve_reparse(name) {
+            return Ok(security);
+        }
         let ino = self.resolve(name, |_| {})?;
         Ok(FileSecurity {
             attributes: self.file_info(ino, None)?.file_attributes,
@@ -220,6 +277,35 @@ impl FileSystemContext for Mount {
 
     fn get_security(&self, _: &OpenFile, output: Option<&mut [c_void]>) -> Result<u64> {
         self.copy_security(output)
+    }
+
+    fn get_reparse_point_by_name(
+        &self,
+        name: &U16CStr,
+        is_directory: bool,
+        output: &mut [u8],
+    ) -> Result<u64> {
+        if is_directory {
+            return Err(STATUS_NOT_A_REPARSE_POINT.into());
+        }
+        let ino = self.resolve(name, |_| {})?;
+        if !matches!(
+            self.vfs.inode_kind(ino).map_err(fs_error)?,
+            InodeKind::Tool | InodeKind::Search
+        ) {
+            return Err(STATUS_NOT_A_REPARSE_POINT.into());
+        }
+        if !output.is_empty() {
+            output
+                .get_mut(..self.shim_link.len())
+                .ok_or(STATUS_BUFFER_TOO_SMALL)?
+                .copy_from_slice(&self.shim_link);
+        }
+        Ok(self.shim_link.len() as u64)
+    }
+
+    fn get_reparse_point(&self, _: &OpenFile, name: &U16CStr, output: &mut [u8]) -> Result<u64> {
+        self.get_reparse_point_by_name(name, false, output)
     }
 
     fn open(
@@ -276,10 +362,10 @@ impl FileSystemContext for Mount {
                         return Err(error);
                     }
                 };
-                self.controls
-                    .lock()
-                    .unwrap()
-                    .insert(fh, Arc::downgrade(&control));
+                if let Err(error) = self.controls.insert(fh, &control) {
+                    self.release(open);
+                    return Err(error);
+                }
                 open.control = Some(control);
             }
         }

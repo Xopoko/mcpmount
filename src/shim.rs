@@ -170,7 +170,10 @@ pub(super) fn run(args: &[OsString]) -> anyhow::Result<std::process::ExitCode> {
             let parsed = match parse(args, &default_stdin, &options, &fallback, terminal) {
                 Ok(parsed) => parsed,
                 Err(error) => {
-                    eprintln!("{error}\nRun this tool with --help for usage.");
+                    let _ = writeln!(
+                        io::stderr().lock(),
+                        "{error}\nRun this tool with --help for usage."
+                    );
                     return Ok(ExitCode::from(2));
                 }
             };
@@ -190,7 +193,8 @@ pub(super) fn run(args: &[OsString]) -> anyhow::Result<std::process::ExitCode> {
                         } else {
                             "Ctrl-D"
                         };
-                        eprintln!(
+                        let _ = writeln!(
+                            io::stderr().lock(),
                             "Expected a JSON object on stdin. Enter it and press {eof}, or use {{}} for a call with no arguments."
                         );
                     }

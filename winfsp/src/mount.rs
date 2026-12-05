@@ -1,9 +1,10 @@
 use std::ffi::OsString;
-use std::io;
+use std::io::{self, Write};
 use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::ptr::null;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use mcpfs_vfs::{MountOptions, OpenLimits, Vfs, parse_mount};
@@ -14,19 +15,19 @@ use windows::Win32::System::LibraryLoader::{
 };
 use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
 use windows::core::{HSTRING, PCWSTR, w};
-use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
 use windows_sys::Win32::System::Console::{
     CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT,
     SetConsoleCtrlHandler,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, EVENT_MODIFY_STATE, INFINITE, OpenEventW, SetEvent, WaitForSingleObject,
+    CreateEventW, INFINITE, SetEvent, WaitForSingleObject,
 };
-use winfsp::U16CString;
 use winfsp::host::FileSystemHost;
 
-use crate::fs::{DISPATCHER_THREADS, Mount, volume_params};
+use crate::fs::{Controls, DISPATCHER_THREADS, Mount, volume_params};
 use crate::security::{check, for_current_user, owned_handle};
+use crate::stop_pipe;
 
 const USAGE: &str = "\
 mcpfs-winfsp mount [--request-timeout SECONDS] SERVER_URI MOUNTPOINT [--resource URI]... [-- PROGRAM ARG...]
@@ -46,14 +47,9 @@ pub struct Shutdown {
 
 impl Shutdown {
     fn install() -> Result<&'static Self> {
-        let name = Self::event_name(std::process::id());
-        // Create manual-reset events. The stop event is shared with the unmount command.
+        // Manual-reset events bridge native console and WinFsp callbacks.
         let (requested, complete) = unsafe {
-            let requested = owned_handle(CreateEventW(null(), 1, 0, name.as_ptr()))?;
-            ensure!(
-                GetLastError() != ERROR_ALREADY_EXISTS,
-                "unmount event already exists"
-            );
+            let requested = owned_handle(CreateEventW(null(), 1, 0, null()))?;
             let complete = owned_handle(CreateEventW(null(), 1, 0, null()))?;
             (requested, complete)
         };
@@ -66,20 +62,6 @@ impl Shutdown {
         Ok(signal)
     }
 
-    fn event_name(pid: u32) -> U16CString {
-        U16CString::from_str(format!(r"Local\mcpfs-winfsp-stop-{pid}")).unwrap()
-    }
-
-    fn unmount(pid: u32) -> Result<()> {
-        let name = Self::event_name(pid);
-        // Signal a mount in this Windows session; opening the event requires permission.
-        unsafe {
-            let requested = owned_handle(OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr()))
-                .with_context(|| format!("opening the unmount event for PID {pid}"))?;
-            check(SetEvent(requested.as_raw_handle())).context("requesting unmount")
-        }
-    }
-
     pub fn request(&self) {
         // The event remains valid for the lifetime of the process.
         unsafe { SetEvent(self.requested.as_raw_handle()) };
@@ -88,6 +70,12 @@ impl Shutdown {
     fn is_requested(&self) -> bool {
         // A zero wait lets startup honor an unmount request before publishing the volume.
         unsafe { WaitForSingleObject(self.requested.as_raw_handle(), 0) == WAIT_OBJECT_0 }
+    }
+
+    async fn wait_during_startup(&self) {
+        while !self.is_requested() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
     }
 
     fn wait(&self) -> io::Result<()> {
@@ -201,6 +189,7 @@ fn mount(args: &[OsString]) -> Result<()> {
             shim.display()
         )
     })?;
+    let link = crate::reparse::shim_link(&shim).context("resolving the installed tool shim")?;
     let mut options = MountOptions::windows(image.into());
     options.request_timeout = request_timeout;
     init_winfsp()?;
@@ -208,22 +197,42 @@ fn mount(args: &[OsString]) -> Result<()> {
     let runtime = Runtime::new()?;
     let shutdown = Shutdown::install().context("registering shutdown handlers")?;
     let result = (|| {
+        let pipe = runtime
+            .block_on(async { stop_pipe::listen() })
+            .context("opening the unmount pipe")?;
+        let listener = runtime.spawn(async move {
+            if let Err(error) = stop_pipe::serve(pipe, shutdown).await {
+                let _ = writeln!(io::stderr().lock(), "mcpfs-winfsp: stop pipe: {error}");
+                shutdown.request();
+            }
+        });
         let limits = OpenLimits {
             handles: 8192,
             snapshot_bytes: 256 * 1024 * 1024,
         };
-        let (vfs, sessions) = runtime.block_on(Vfs::connect(servers, options, Some(limits)))?;
+        let Some((vfs, sessions)) = runtime.block_on(Vfs::connect_cancellable(
+            servers,
+            options,
+            Some(limits),
+            shutdown.wait_during_startup(),
+        ))?
+        else {
+            return Ok(());
+        };
         let mounted = (|| {
             if shutdown.is_requested() {
                 return Ok(());
             }
             let (closing, open_state) = watch::channel(false);
+            let controls = Arc::new(Controls::default());
             let fs = Mount::new(
                 vfs,
                 runtime.handle().clone(),
                 security,
                 open_state,
                 shutdown,
+                controls.clone(),
+                link,
             );
             let mut host = FileSystemHost::<Mount>::new(volume_params(), fs)
                 .context("creating the WinFsp volume")?;
@@ -231,18 +240,22 @@ fn mount(args: &[OsString]) -> Result<()> {
                 .with_context(|| format!("mounting {}", path.display()))?;
             host.start_with_threads(DISPATCHER_THREADS)
                 .context("starting the WinFsp dispatcher")?;
-            eprintln!(
+            let stopped = writeln!(
+                io::stderr().lock(),
                 "mcpfs-winfsp: mounted {} (PID {})",
                 path.display(),
                 std::process::id()
-            );
-            let stopped = shutdown.wait();
+            )
+            .context("writing mount readiness")
+            .and_then(|()| shutdown.wait().context("waiting for unmount"));
             closing.send_replace(true);
+            controls.drain(Duration::from_secs(1));
             host.stop();
             host.unmount();
-            stopped.context("waiting for unmount")
+            stopped
         })();
         let closed = runtime.block_on(sessions.shutdown());
+        listener.abort();
         mounted.and(closed)
     })();
     shutdown.finish();
@@ -254,7 +267,7 @@ pub fn run() -> Result<()> {
     match args.as_slice() {
         [command, rest @ ..] if command == "mount" => {
             if matches!(rest, [flag] if flag == "--help" || flag == "-h") {
-                println!("{USAGE}");
+                writeln!(io::stdout().lock(), "{USAGE}")?;
                 Ok(())
             } else {
                 mount(rest)
@@ -266,10 +279,13 @@ pub fn run() -> Result<()> {
                 .context("expected a process ID")?
                 .parse()
                 .context("invalid process ID")?;
-            Shutdown::unmount(pid)
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(stop_pipe::unmount(pid))
         }
         [flag] if flag == "--help" || flag == "-h" => {
-            println!("{USAGE}");
+            writeln!(io::stdout().lock(), "{USAGE}")?;
             Ok(())
         }
         _ => bail!("{USAGE}"),

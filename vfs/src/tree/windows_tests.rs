@@ -135,12 +135,16 @@ fn named_windows_mount_indexes_merged_aliases_and_scoped_published_paths() {
     );
     for path in merged {
         let Descriptor::Tool {
-            command, options, ..
+            command,
+            options,
+            help,
+            ..
         } = descriptor(&tree, path)
         else {
             panic!("expected tool")
         };
         assert_eq!(path.rsplit('/').next().unwrap(), command);
+        assert!(help.contains(&format!("\nSYNOPSIS\n  {command} --help\n")));
         assert_eq!(options["flag"], "boolean");
         assert!(Arc::ptr_eq(
             &image,

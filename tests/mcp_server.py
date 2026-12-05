@@ -352,6 +352,8 @@ def serve_stdio():
     request_log = (
         Path(sys.argv[sys.argv.index("--request-log") + 1]) if "--request-log" in sys.argv else None
     )
+    startup = Path(sys.argv[sys.argv.index("--hold-discovery") + 1]) if "--hold-discovery" in sys.argv else None
+    exit_marker = Path(sys.argv[sys.argv.index("--exit-marker") + 1]) if "--exit-marker" in sys.argv else None
 
     def send(message):
         with reply_lock:
@@ -372,6 +374,9 @@ def serve_stdio():
         if request_log:
             with request_log.open("a") as log:
                 print(method, file=log)
+        if startup and method == "tools/list":
+            startup.touch()
+            continue
         params = request.get("params", {})
         if "id" not in request:
             if method == "notifications/cancelled":
@@ -435,6 +440,8 @@ def serve_stdio():
         if method == "tools/list" and "--stop-reading" in sys.argv:
             while True:
                 time.sleep(20)
+    if exit_marker:
+        exit_marker.touch()
 
 
 if __name__ == "__main__":

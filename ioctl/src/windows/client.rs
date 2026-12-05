@@ -1,10 +1,12 @@
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io;
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use std::ptr;
 
 use anyhow::{Context, Result, ensure};
+use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
 use windows_sys::Win32::System::IO::DeviceIoControl;
 
 use super::{APPEND, DESCRIBE, MAX_WAIT_MS, NEXT, RUN, WAIT};
@@ -16,7 +18,12 @@ pub struct Client(File);
 
 impl Client {
     pub fn open(path: &Path) -> Result<Self> {
-        File::open(path).map(Self).context("opening mounted tool")
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .map(Self)
+            .context("opening mounted tool")
     }
 
     fn control(&self, code: u32, input: &[u8], output: &mut [u8]) -> io::Result<()> {

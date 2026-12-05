@@ -77,7 +77,7 @@ impl Transport<RoleClient> for StdioTransport {
             match self.catalog.decode(message) {
                 Ok(message) => return Some(message),
                 Err(error) => {
-                    eprintln!("mcpfs: decoding stdio response: {error}");
+                    crate::report(format_args!("decoding stdio response: {error}"));
                 }
             }
         }

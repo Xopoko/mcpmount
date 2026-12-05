@@ -154,6 +154,7 @@ pub(crate) fn descriptor(name: &str, command: &str, desc: &Value) -> Result<Vec<
             (fields, options.fallback)
         },
     );
+    let help = rename_synopsis(&help, &crate::tree::component(name), command);
     Ok(serde_json::to_vec(&Descriptor::Tool {
         version: 1,
         name: name.into(),
@@ -167,11 +168,36 @@ pub(crate) fn descriptor(name: &str, command: &str, desc: &Value) -> Result<Vec<
 
 pub(crate) fn rename_descriptor(bytes: &[u8], name: &str) -> Result<Vec<u8>> {
     let mut descriptor: Descriptor = serde_json::from_slice(bytes)?;
-    let Descriptor::Tool { command, .. } = &mut descriptor else {
+    let Descriptor::Tool { command, help, .. } = &mut descriptor else {
         unreachable!("only tool descriptors are renamed")
     };
+    *help = rename_synopsis(help, command, name);
     *command = name.into();
     Ok(serde_json::to_vec(&descriptor)?)
+}
+
+fn rename_synopsis(help: &str, old: &str, new: &str) -> String {
+    let Some((head, tail)) = help.split_once("\nSYNOPSIS\n") else {
+        return help.into();
+    };
+    let Some((synopsis, rest)) = tail.split_once("\n\n") else {
+        return help.into();
+    };
+    let old = format!("  {old} ");
+    let mut renamed = format!("{head}\nSYNOPSIS\n");
+    for (index, line) in synopsis.lines().enumerate() {
+        if index != 0 {
+            renamed.push('\n');
+        }
+        if let Some(args) = line.strip_prefix(&old) {
+            renamed.push_str(&format!("  {new} {args}"));
+        } else {
+            renamed.push_str(line);
+        }
+    }
+    renamed.push_str("\n\n");
+    renamed.push_str(rest);
+    renamed
 }
 
 pub(crate) fn script(executable: &Path, name: &str, desc: &Value) -> Vec<u8> {
@@ -332,7 +358,11 @@ fn executable_help_uses_the_same_header_and_option_fallback_as_the_bash_script()
     else {
         panic!("expected tool descriptor")
     };
-    assert_eq!(help, expected_help);
+    assert_eq!(
+        help,
+        rename_synopsis(&expected_help, "nul.", "%6Eul%2E.exe")
+    );
+    assert!(help.contains("\nSYNOPSIS\n  %6Eul%2E.exe --help\n"));
     assert_eq!(command, "%6Eul%2E.exe");
     assert_eq!(default_stdin, "-");
     assert_eq!(options["flag"], "boolean");
