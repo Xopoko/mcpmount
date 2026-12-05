@@ -37,21 +37,26 @@ pub(crate) struct StdioTransport {
     transport: AsyncRwTransport<RawClient, ChildStdout, ChildStdin>,
     catalog: CatalogRequests,
     #[cfg(windows)]
+    job: windows::job::Job,
+    #[cfg(windows)]
     write_order: windows::WriteOrder,
 }
 
 impl StdioTransport {
     pub(crate) fn spawn(mut command: Command) -> io::Result<Self> {
-        let mut child = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()?;
+        command.stdin(Stdio::piped()).stdout(Stdio::piped());
+        #[cfg(windows)]
+        let (mut child, job) = windows::job::Job::spawn(&mut command)?;
+        #[cfg(not(windows))]
+        let mut child = command.spawn()?;
         let stdout = child.stdout.take().expect("piped child stdout");
         let stdin = child.stdin.take().expect("piped child stdin");
         Ok(Self {
             child,
             transport: AsyncRwTransport::new(stdout, stdin),
             catalog: CatalogRequests::default(),
+            #[cfg(windows)]
+            job,
             #[cfg(windows)]
             write_order: windows::WriteOrder::default(),
         })
@@ -91,7 +96,15 @@ impl Transport<RoleClient> for StdioTransport {
         };
         match tokio::time::timeout(Duration::from_secs(3), graceful).await {
             Ok(status) => status.map(|_| ()),
-            Err(_) => self.child.kill().await,
+            Err(_) => {
+                #[cfg(windows)]
+                {
+                    self.job.terminate()?;
+                    self.child.wait().await.map(|_| ())
+                }
+                #[cfg(not(windows))]
+                self.child.kill().await
+            }
         }
     }
 }

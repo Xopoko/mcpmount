@@ -25,6 +25,7 @@ use windows_sys::Win32::System::Threading::{
 };
 use winfsp::host::FileSystemHost;
 
+use crate::diagnostics;
 use crate::fs::{Controls, DISPATCHER_THREADS, Mount, volume_params};
 use crate::security::{check, for_current_user, owned_handle};
 use crate::stop_pipe;
@@ -202,7 +203,7 @@ fn mount(args: &[OsString]) -> Result<()> {
             .context("opening the unmount pipe")?;
         let listener = runtime.spawn(async move {
             if let Err(error) = stop_pipe::serve(pipe, shutdown).await {
-                let _ = writeln!(io::stderr().lock(), "mcpfs-winfsp: stop pipe: {error}");
+                diagnostics::report(format_args!("mcpfs-winfsp: stop pipe: {error}"));
                 shutdown.request();
             }
         });
@@ -240,19 +241,29 @@ fn mount(args: &[OsString]) -> Result<()> {
                 .with_context(|| format!("mounting {}", path.display()))?;
             host.start_with_threads(DISPATCHER_THREADS)
                 .context("starting the WinFsp dispatcher")?;
-            let stopped = writeln!(
-                io::stderr().lock(),
-                "mcpfs-winfsp: mounted {} (PID {})",
-                path.display(),
-                std::process::id()
-            )
-            .context("writing mount readiness")
-            .and_then(|()| shutdown.wait().context("waiting for unmount"));
+            let (failed, readiness_error) = std::sync::mpsc::sync_channel(1);
+            diagnostics::report_result(
+                format_args!(
+                    "mcpfs-winfsp: mounted {} (PID {})",
+                    path.display(),
+                    std::process::id()
+                ),
+                move |result| {
+                    if let Err(error) = result {
+                        let _ = failed.try_send(error);
+                        shutdown.request();
+                    }
+                },
+            );
+            let stopped = shutdown.wait().context("waiting for unmount");
             closing.send_replace(true);
             controls.drain(Duration::from_secs(1));
             host.stop();
             host.unmount();
-            stopped
+            match readiness_error.try_recv() {
+                Ok(error) => Err(error).context("writing mount readiness"),
+                Err(_) => stopped,
+            }
         })();
         let closed = runtime.block_on(sessions.shutdown());
         listener.abort();

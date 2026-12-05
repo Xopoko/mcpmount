@@ -35,7 +35,24 @@ pub const MAX_TOOL_INPUT: usize = 8 * 1024 * 1024;
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_OBSERVED_MIME_BYTES: usize = 1024 * 1024;
 
+#[cfg(windows)]
+type DiagnosticSink = fn(std::fmt::Arguments<'_>);
+
+#[cfg(windows)]
+static DIAGNOSTIC_SINK: std::sync::OnceLock<DiagnosticSink> = std::sync::OnceLock::new();
+
+/// Route diagnostics to the Windows adapter's nonblocking output worker.
+#[cfg(windows)]
+pub fn set_diagnostic_sink(sink: DiagnosticSink) {
+    let _ = DIAGNOSTIC_SINK.set(sink);
+}
+
 fn report(args: std::fmt::Arguments<'_>) {
+    #[cfg(windows)]
+    if let Some(sink) = DIAGNOSTIC_SINK.get() {
+        sink(format_args!("mcpfs: {args}"));
+        return;
+    }
     let _ = writeln!(io::stderr().lock(), "mcpfs: {args}");
 }
 

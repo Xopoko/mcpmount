@@ -2,6 +2,9 @@ use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
 
+#[cfg(windows)]
+pub(super) mod job;
+
 const DEFAULT_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD";
 
 #[cfg(any(windows, test))]

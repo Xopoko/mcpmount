@@ -1,4 +1,6 @@
 #[cfg(windows)]
+mod diagnostics;
+#[cfg(windows)]
 mod fs;
 #[cfg(windows)]
 mod mount;
@@ -13,11 +15,13 @@ use std::process::ExitCode;
 
 #[cfg(windows)]
 fn main() -> ExitCode {
-    use std::io::Write;
+    if diagnostics::install().is_err() {
+        return ExitCode::FAILURE;
+    }
     match mount::run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            let _ = writeln!(std::io::stderr().lock(), "mcpfs-winfsp: {error:#}");
+            diagnostics::report_at_exit(format_args!("mcpfs-winfsp: {error:#}"));
             ExitCode::FAILURE
         }
     }

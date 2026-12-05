@@ -62,7 +62,7 @@ try {
 
 Tools and search use `.exe` files. Names are case-insensitive, Windows-reserved names and characters are escaped, and merged names use `~` between the server and the name. Extended-attribute metadata is unavailable on Windows. Run a tool with `--help` for its arguments. [Windows naming, mount options, and limits](docs/windows.md)
 
-In cmd.exe use `tools\foo.exe`. In Git Bash use `./tools/foo.exe`. Codex CLI 0.174 discovered and ran mounted tools from `pwsh` in a local test with the default Windows sandbox settings.
+In cmd.exe use `tools\foo.exe`. In Git Bash use `./tools/foo.exe`. In a local test with default settings, Codex CLI 0.174 (default Windows sandbox, `pwsh`) and Claude Code 2.1 (Git Bash) found the mounted tools, read their `--help`, and ran them.
 
 For positional JSON, PowerShell 7 accepts `'{"foo":17}'`. Windows PowerShell 5.1 needs the inner quotes escaped when passing the argument to a native executable, as in `& 'M:\tools\do_stuff.exe' '{\"foo\":17}'` with the test server.
 

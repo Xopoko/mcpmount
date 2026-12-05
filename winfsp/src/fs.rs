@@ -61,6 +61,7 @@ pub fn volume_params() -> VolumeParams {
         .case_preserved_names(true)
         .unicode_on_disk(true)
         .persistent_acls(true)
+        .post_cleanup_when_modified_only(false)
         .reparse_points(true)
         .device_control(true)
         .sector_size(SECTOR_SIZE)
@@ -380,6 +381,12 @@ impl FileSystemContext for Mount {
         // The VFS limits a published relative path to 200 UTF-16 units.
         out.set_normalized_name(&canonical, None);
         Ok(open)
+    }
+
+    fn cleanup(&self, open: &OpenFile, _: Option<&U16CStr>, _: u32) {
+        if let Some(control) = &open.control {
+            control.close();
+        }
     }
 
     fn close(&self, open: OpenFile) {

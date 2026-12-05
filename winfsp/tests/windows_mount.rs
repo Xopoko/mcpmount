@@ -1,5 +1,8 @@
 #![cfg(windows)]
 
+#[path = "windows_mount/regressions.rs"]
+mod regressions;
+
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::os::windows::fs::OpenOptionsExt;
@@ -64,15 +67,19 @@ impl RunningMount {
             .stderr(File::create(&log)?)
             .spawn()?;
         let mut mount = Self { child, log };
+        mount.wait_ready(root)?;
+        Ok(mount)
+    }
+
+    fn wait_ready(&mut self, root: &Path) -> Result<()> {
         let search = root.join("search.exe");
         eventually(Duration::from_secs(30), || {
-            if let Some(status) = mount.child.try_wait()? {
-                bail!("mount exited with {status}: {}", mount.diagnostic());
+            if let Some(status) = self.child.try_wait()? {
+                bail!("mount exited with {status}: {}", self.diagnostic());
             }
             Ok(search.is_file())
         })
-        .with_context(|| mount.diagnostic())?;
-        Ok(mount)
+        .with_context(|| self.diagnostic())
     }
 
     fn diagnostic(&self) -> String {
