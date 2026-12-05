@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+# Build the Windows release of one commit in Git Bash:
+#   scripts/release-windows VERSION COMMIT OUTDIR
+# OUTDIR receives mcpmount-VERSION-x86_64-pc-windows-msvc.zip, the source zip
+# mcpmount-VERSION-source.zip with every Rust dependency vendored, and a SHA-256
+# file for each. The executables are built offline from the source zip's tree.
+# Needs Rust with the MSVC toolchain, LLVM with LIBCLANG_PATH set, and Python 3
+# (PYTHON, default python).
+set -euo pipefail
+unset CDPATH
+if (( $# != 3 )); then
+  echo 'usage: release-windows VERSION COMMIT OUTDIR' >&2
+  exit 2
+fi
+version=$1
+commit=$2
+repo=$(cd -- "$(dirname -- "$0")/.." && pwd)
+mkdir -p -- "$3"
+out=$(cd -- "$3" && pwd)
+python=${PYTHON:-python}
+name=mcpmount-$version
+target=x86_64-pc-windows-msvc
+outputs=("$name-source.zip" "$name-source.zip.sha256" "$name-$target.zip" "$name-$target.zip.sha256")
+for file in "${outputs[@]}"; do
+  if [[ -e $out/$file ]]; then
+    echo "error: $out/$file already exists" >&2
+    exit 1
+  fi
+done
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+src=$work/$name
+ready=$work/out
+mkdir "$ready"
+
+# Zip DIR/ENTRY with Unix modes: Git's modes for the commit's files, and the
+# executable bit for .exe files and vendored scripts.
+archive() {
+  "$python" -I -c '
+import os, re, sys, zipfile
+parent, entry, out, tree = sys.argv[1:]
+with open(tree, "rb") as f:
+    records = [r.decode("utf-8") for r in f.read().split(b"\0") if r]
+executables = {entry + "/" + r.split("\t", 1)[1] for r in records if r.startswith("100755 ")}
+with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+    for top, dirs, files in os.walk(os.path.join(parent, entry)):
+        dirs.sort()
+        for name in sorted(files):
+            path = os.path.join(top, name)
+            arcname = os.path.relpath(path, parent).replace(os.sep, "/")
+            info = zipfile.ZipInfo.from_file(path, arcname, strict_timestamps=False)
+            with open(path, "rb") as f:
+                data = f.read()
+            vendored = arcname.startswith(entry + "/vendor/")
+            executable = (arcname in executables or name.endswith(".exe")
+                          or vendored and re.match(rb"#!\s*/", data))
+            info.create_system = 3
+            info.external_attr = (0o100755 if executable else 0o100644) << 16
+            info.compress_type = zipfile.ZIP_DEFLATED
+            z.writestr(info, data, compresslevel=9)
+' "$(cygpath -w "$1")" "$2" "$(cygpath -w "$ready/$3")" "$(cygpath -w "$work/tree")"
+  (cd "$ready" && sha256sum "$3" >"$3.sha256")
+}
+
+git -C "$repo" archive --prefix="$name/" "$commit" | tar -x -C "$work"
+git -C "$repo" ls-tree -rz "$commit" >"$work/tree"
+mkdir "$src/.cargo"
+(cd "$src" && cargo vendor --locked --versioned-dirs vendor >.cargo/config.toml)
+"$python" -I "$(cygpath -w "$src/scripts/third_party_notices.py")" "$(cygpath -w "$src")" "$(cygpath -w "$src/THIRD-PARTY-NOTICES.txt")"
+archive "$work" "$name" "$name-source.zip"
+
+# Link the C runtime statically and keep local paths out of the executables.
+wwork=$(cygpath -w "$work")
+flags=(-C target-feature=+crt-static "--remap-path-prefix=$wwork=/build" -C 'link-arg=/PDBALTPATH:%_PDB%')
+CARGO_ENCODED_RUSTFLAGS=$(IFS=$'\x1f'; echo "${flags[*]}")
+export CARGO_ENCODED_RUSTFLAGS
+export CARGO_TARGET_DIR="$wwork\\target"
+(cd "$src" && cargo build --frozen --release --target "$target" -p mcpmount -p mcpfs)
+
+stage=$work/stage/$name
+mkdir -p "$stage/docs"
+bin=$work/target/$target/release
+cp "$bin/mcpmount.exe" "$bin/mcpfs.exe" "$src/LICENSE" "$src/LICENSE-GPL-3.0.txt" "$src/NOTICE" \
+  "$src/README.md" "$src/THIRD-PARTY-NOTICES.txt" "$stage/"
+cp "$src/docs/windows.md" "$stage/docs/"
+
+# The paths go through stdin, since Git Bash rewrites POSIX paths in arguments.
+for path in "$work" ${USERPROFILE:+"$USERPROFILE"}; do
+  cygpath -w "$path"
+  cygpath -m "$path"
+  cygpath -u "$path"
+done | "$python" -I -c '
+import sys
+paths = [line.strip().lower() for line in sys.stdin if line.strip()]
+for exe in sys.argv[1:]:
+    with open(exe, "rb") as f:
+        data = f.read().lower()
+    for path in paths:
+        if path.encode("utf-8") in data or path.encode("utf-16-le") in data:
+            sys.exit(f"error: {exe} contains {path}")
+' "$(cygpath -w "$stage/mcpmount.exe")" "$(cygpath -w "$stage/mcpfs.exe")"
+archive "$work/stage" "$name" "$name-$target.zip"
+mv -- "${outputs[@]/#/$ready/}" "$out/"

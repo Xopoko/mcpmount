@@ -22,8 +22,8 @@ const ADAPTER: &str = env!("CARGO_BIN_EXE_mcpmount");
 const BASH: &str = r"C:\Program Files\Git\bin\bash.exe";
 static VOLUME_TEST: Mutex<()> = Mutex::new(());
 
-/// Builds `mcpfs.exe` next to the adapter once per run. Every mount needs it,
-/// and a clean target directory does not have it yet.
+/// Builds `mcpfs.exe` once per run and puts it next to the adapter. Every
+/// mount needs it, and a clean target directory does not have it yet.
 fn shim() -> Result<()> {
     static BUILT: OnceLock<Result<(), String>> = OnceLock::new();
     BUILT
@@ -32,23 +32,39 @@ fn shim() -> Result<()> {
         .map_err(anyhow::Error::msg)
 }
 
+/// The nested build cannot see the outer `--target`, `--target-dir` or
+/// `--profile`, so it may land elsewhere; the shim is then copied.
 fn build_shim() -> Result<()> {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-    let adapter = Path::new(ADAPTER);
     let mut cargo = command(env!("CARGO"));
-    cargo
-        .current_dir(repo)
-        .args(["build", "--locked", "-p", "mcpfs"]);
-    if adapter
-        .parent()
-        .and_then(Path::file_name)
-        .is_some_and(|name| name == "release")
-    {
+    cargo.current_dir(repo).args([
+        "build",
+        "--locked",
+        "-p",
+        "mcpfs",
+        "--message-format=json-render-diagnostics",
+    ]);
+    if !cfg!(debug_assertions) {
         cargo.arg("--release");
     }
-    stdout(&cargo.output()?)?;
-    let shim = adapter.with_file_name("mcpfs.exe");
-    ensure!(shim.is_file(), "mcpfs.exe is missing next to {ADAPTER}");
+    let output = cargo.output()?;
+    let built = stdout(&output)?
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|message| message["target"]["name"] == "mcpfs")
+        .find_map(|message| message["executable"].as_str().map(PathBuf::from))
+        .context("cargo reported no mcpfs executable")?;
+    let shim = Path::new(ADAPTER).with_file_name("mcpfs.exe");
+    // Compare contents: the shim may be the built file itself, a hard link to
+    // it, or a copy that a parallel run with the same target directory made.
+    // Replace the directory entry instead of writing through it, so a Cargo
+    // artifact hard-linked from deps\ keeps its contents.
+    let fresh = fs::read(&built)?;
+    if fs::read(&shim).ok().as_ref() != Some(&fresh) {
+        let temp = shim.with_extension(format!("exe.{}", std::process::id()));
+        fs::write(&temp, &fresh).with_context(|| format!("write {}", temp.display()))?;
+        fs::rename(&temp, &shim).with_context(|| format!("replace {}", shim.display()))?;
+    }
     Ok(())
 }
 

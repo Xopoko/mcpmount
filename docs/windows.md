@@ -1,6 +1,6 @@
 # mcpmount on Windows
 
-mcpmount adds a native Windows adapter built on [WinFsp](https://winfsp.dev/) to the openai/mcpfs code. The Linux adapters (FUSE and virtio-fs) use the upstream layout, scripts and ioctl ABI.
+mcpmount adds a native Windows adapter built on [WinFsp](https://github.com/winfsp/winfsp) (Windows File System Proxy, Copyright (C) Bill Zissimopoulos) to the openai/mcpfs code. The Linux adapters (FUSE and virtio-fs) use the upstream layout, scripts and ioctl ABI.
 
 ## Pieces
 
@@ -21,13 +21,13 @@ mcpmount mount https://developers.openai.com/mcp M:
 mcpmount mount M: --server docs https://developers.openai.com/mcp --server local stdio:// --command python server.py
 ```
 
-- Run `mcpmount` from its directory or add that directory to `PATH`. Keep `mcpfs.exe` next to `mcpmount.exe`.
+- The examples assume the directory with `mcpmount.exe` is on `PATH`. From that directory, PowerShell runs it as `.\mcpmount.exe`. Keep `mcpfs.exe` next to `mcpmount.exe`.
 - The mountpoint is a free drive letter (`M:`) or a directory path on a local NTFS volume that does not exist yet and whose parent exists. WinFsp creates and removes the directory.
 - The mount is read-only and runs in the foreground. Ctrl+C, closing the console, or running `mcpmount unmount PID` in the same Windows session requests an orderly unmount. The stop pipe accepts requests from the mounting user. The client retries a busy or disconnected pipe within a two-second deadline and verifies the server PID on each connection. Shutdown cancels discovery or running calls, allows up to one second for tool handles to close, and closes MCP sessions. The adapter queues its readiness message and PID for stderr. A reported write failure triggers cleanup. An unread stderr pipe can delay or drop diagnostics while filesystem operations and shutdown continue. WinFsp removes the volume if the daemon is forcibly terminated.
-- Arguments after the mountpoint are the same as on Linux and are parsed by the shared `parse_mount`. `--request-timeout SECONDS` sets the per-request timeout for `resources/read` and `tools/call` on every adapter. The default is 5 seconds. Put the flag before the positional mount arguments or among the mount options before a stdio command. In the named form it can also go between the mountpoint and the first `--server`. A timeout result is returned at the deadline. If the request was sent, its cancellation notification is sent in the background with up to two seconds of waiting.
+- Arguments after the mountpoint are the same as on Linux and are parsed by the shared `parse_mount`. `--request-timeout SECONDS` sets the per-request timeout for `resources/read` and `tools/call` on every adapter. The default is 5 seconds. Put the flag directly after `mount` in either form or among the mount options before a stdio command. In the named form it can also go between the mountpoint and the first `--server`. A timeout result is returned at the deadline. If the client has already queued the request, it then tries to send a cancellation notification in the background for up to two seconds.
 - The security descriptor grants the mounting user read and execute access and SYSTEM read access. An OWNER RIGHTS entry keeps opens with `MAXIMUM_ALLOWED` read-only.
 - Stdio servers are resolved on Windows through `PATH` and `PATHEXT`, so `npx`, `uvx` and other `.cmd` launchers work. `PATHEXT` also applies to an explicit path without an extension. Batch launcher paths preserve literal percent signs. Child processes start without a console window and run in a kill-on-close Job Object. Shutdown terminates the whole job if the stdio process takes more than three seconds to exit gracefully.
-- After the 10-second discovery probe times out, a successful legacy `initialize` can still establish a session. If a stdio server rejects `initialize`, the client waits up to 30 seconds for an outstanding discovery reply, within the 120-second connection deadline. It reuses a successful reply to establish the session on the same connection. When startup fails, a late discovery error is included in its diagnostic. For Streamable HTTP, an `initialize` rejection ends negotiation.
+- After the 10-second discovery probe times out, a successful legacy `initialize` can still establish a session. If a stdio server rejects `initialize`, the client waits up to 30 seconds for an outstanding discovery reply, within the 120-second connection deadline. It reuses a successful reply to establish the session on the same connection. When connection negotiation fails, a late discovery error is included in its diagnostic. For Streamable HTTP, an `initialize` rejection ends negotiation.
 
 ## Layout and names
 
@@ -72,11 +72,11 @@ The shim opens the published path with `GENERIC_READ` and `FILE_FLAG_OPEN_REPARS
 
 `mcpfs.exe` running under any tool name follows the Linux tool script. `--help` prints the help text. `--name VALUE` and `--name=VALUE` are typed by the descriptor table, and boolean flags may omit the value. `--pretty[=true|false]` and `--` work as on Linux, and one positional JSON object or JSON on stdin is accepted. When stdin is a console and the descriptor says `-`, the shim prompts for a JSON object and uses Ctrl-Z followed by Enter on a native console, or Ctrl-D on a Unix-style terminal. Output formatting and exit codes are the Linux helper's, via the shared `write_result`. Under `search.exe` it runs the Linux search command over the descriptor's index. A native console receives UTF-16 output through `WriteConsoleW` with its existing code page. Redirected output contains raw UTF-8 bytes.
 
-With the test server, use `.\tools\do_stuff.exe '{"foo":17}'` in PowerShell 7.3 or later, or `.\tools\do_stuff.exe '{\"foo\":17}'` in Windows PowerShell 5.1 and PowerShell 7.0 to 7.2.
+With the test server, use `.\tools\do_stuff.exe '{"foo":17}'` in PowerShell 7.3 or later with default settings, or `.\tools\do_stuff.exe '{\"foo\":17}'` in Windows PowerShell 5.1, PowerShell 7.0 to 7.2 with default settings, and with `$PSNativeCommandArgumentPassing = 'Legacy'`.
 
 ## Build and test
 
-The build requires Rust stable with the MSVC toolchain, Visual Studio C++ build tools, and LLVM (`LIBCLANG_PATH`, for `winfsp-sys` bindgen). Mounting and the live tests also need the WinFsp 2.x runtime. The Rust bindings supply the headers and import library. The adapter loads the runtime from the Windows installation, so WinFsp does not have to be on `PATH`. The live tests use Python 3.11 and Git for Windows in `C:\Program Files\Git`, and build `mcpfs.exe` next to the adapter before the first mount.
+The build requires Rust stable with the MSVC toolchain, Visual Studio C++ build tools, and LLVM (`LIBCLANG_PATH`, for `winfsp-sys` bindgen). Mounting and the live tests also need the WinFsp 2.x runtime. The Rust bindings supply the headers and import library. The adapter loads the runtime from the Windows installation, so WinFsp does not have to be on `PATH`. The live tests use Python 3.11 through the `py` launcher, Git for Windows in `C:\Program Files\Git` and a free drive letter from `M:` to `Z:`. Before the first mount they build `mcpfs.exe` and put it next to the adapter.
 
 ```powershell
 $env:LIBCLANG_PATH = 'C:\Program Files\LLVM\bin'
@@ -86,3 +86,13 @@ cargo test -p mcpmount --test windows_mount -- --ignored   # live WinFsp mount
 ```
 
 On Windows the FUSE and virtio-fs binaries compile to stubs that print an error. The WinFsp binary is a stub on other platforms. Run the upstream test suite on Linux.
+
+## Release build
+
+`scripts/release-windows VERSION COMMIT OUTDIR` builds a release in Git Bash. It needs the build requirements above and Python 3 (`PYTHON`, default `python`). It exports the commit, vendors every Rust dependency with `cargo vendor --locked --versioned-dirs vendor`, writes `THIRD-PARTY-NOTICES.txt` with `scripts/third_party_notices.py` and packs that tree as `mcpmount-VERSION-source.zip`. It then builds the executables offline from the same tree.
+
+```powershell
+cargo build --frozen --release --target x86_64-pc-windows-msvc -p mcpmount -p mcpfs
+```
+
+The build uses these Rust flags: `-C target-feature=+crt-static` links the C runtime statically, `--remap-path-prefix=BUILD_DIR=/build` keeps the build directory out of panic locations, and `-C link-arg=/PDBALTPATH:%_PDB%` records only the PDB file name. The script stops if an executable still contains the build directory or the user profile path in Windows, mixed or POSIX form, as UTF-8 or UTF-16. The Windows zip contains both executables, `LICENSE`, `LICENSE-GPL-3.0.txt`, `NOTICE`, `README.md`, this design note and `THIRD-PARTY-NOTICES.txt`. Each zip gets a SHA-256 file. It stops if `OUTDIR` already holds one of these files, and moves them there only after every step has succeeded.

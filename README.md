@@ -68,7 +68,7 @@ Tools and search use `.exe` files. Names are case-insensitive, Windows-reserved 
 
 In cmd.exe use `tools\foo.exe`. In Git Bash use `./tools/foo.exe`. In a local test with default settings, Codex CLI 0.174 (default Windows sandbox, `pwsh`) and Claude Code 2.1 (Git Bash) found the mounted tools, read their `--help`, and ran them.
 
-For positional JSON, PowerShell 7.3 and later accept `'{"foo":17}'`. Windows PowerShell 5.1 and PowerShell 7.0 to 7.2 need the inner quotes escaped when passing the argument to a native executable, as in `& 'M:\tools\do_stuff.exe' '{\"foo\":17}'` with the test server.
+For positional JSON, PowerShell 7.3 and later with default settings accept `'{"foo":17}'`. Windows PowerShell 5.1, PowerShell 7.0 to 7.2 with default settings, and later versions with `$PSNativeCommandArgumentPassing = 'Legacy'` need the inner quotes escaped when passing the argument to a native executable, as in `& 'M:\tools\do_stuff.exe' '{\"foo\":17}'` with the test server.
 
 ## Roadmap
 
@@ -147,7 +147,7 @@ target/release/mcpfs-fusefs mount /tmp/mcp \
 
 The client first sends `server/discover` and falls back to `initialize` after 10 seconds without a reply. If a stdio server then rejects `initialize` with an error for that request, the client waits up to 30 seconds for the outstanding `server/discover` reply. A successful reply establishes the session on the same connection within the 120-second connection deadline.
 
-Put `--request-timeout SECONDS` before the positional mount arguments or among the options after the mountpoint, before `--` or `--command` for a stdio server. In the named form it can also go between the mountpoint and the first `--server`. It sets the deadline for each resource read and tool call. The default is 5 seconds and fractional values are accepted. Resource subscriptions keep a fixed 5-second deadline.
+Put `--request-timeout SECONDS` directly after `mount` in either form, or among the options after the mountpoint, before `--` or `--command` for a stdio server. In the named form it can also go between the mountpoint and the first `--server`. It sets the deadline for each resource read and tool call. The default is 5 seconds and fractional values are accepted. Resource subscriptions keep a fixed 5-second deadline.
 
 Repeat `--server NAME URI` to add a server. Put its `--resource URI` and `--bearer-token-env VAR` options before `--command`. For stdio, `--command` takes the program and its arguments up to the next `--server`. In a named mount, HTTP bearer tokens come from each server's explicit `--bearer-token-env` option.
 
@@ -302,7 +302,7 @@ The virtio-fs integration test sends filesystem operations and a tool invocation
 cargo test --locked -p mcpfs-fusefs --test linux_mount -- --ignored
 ```
 
-On Windows, the same workspace commands run the portable tests. The live WinFsp tests need the WinFsp runtime, Python 3.11 and Git for Windows in `C:\Program Files\Git`. They build `mcpfs.exe` next to the adapter before the first mount.
+On Windows, the same workspace commands run the portable tests. The live WinFsp tests need the WinFsp runtime, Python 3.11 through the `py` launcher, Git for Windows in `C:\Program Files\Git`, and a free drive letter from `M:` to `Z:`. Before the first mount they build `mcpfs.exe` and put it next to the adapter.
 
 ```powershell
 cargo test --locked -p mcpmount --test windows_mount -- --ignored
@@ -310,17 +310,20 @@ cargo test --locked -p mcpmount --test windows_mount -- --ignored
 
 ## Changes from upstream
 
+mcpmount 0.1.0, dated 2026-12-05, changes openai/mcpfs at commit [48b359f](https://github.com/openai/mcpfs/commit/48b359f59fb58b7d679594d42dadaa205fd2e62c) as follows.
+
 Windows only:
 
 - `mcpmount` mounts servers on a drive letter or a new directory. `mcpmount unmount PID` stops a mount started in the background.
 - `mcpfs.exe` is the tool and search shim. Tools run through the DeviceIoControl ABI described in [docs/windows.md](docs/windows.md).
 - Names are made safe for Windows. Stdio servers are found through `PATH` and `PATHEXT` and run in a Job Object, so the whole process tree stops on unmount.
+- `scripts/release-windows` builds the Windows zip and the source zip of a release.
 
 Shared code, which also changes Linux:
 
 - Every mount command and `scripts/mount` accept `--request-timeout SECONDS`. The default stays 5 seconds. A missing, invalid or repeated value is rejected.
-- The request deadline also covers sending the request. A tool call, resource read or subscription returns at the deadline even when a stdio server stops reading its input. Once a request has been sent, its cancellation is sent in the background.
-- Startup handles a `server/discover` reply that arrives after the fallback to `initialize`. Only stdio reuses it to finish the handshake, as described in [Mount multiple servers](#mount-multiple-servers). When startup fails, a late `server/discover` error is added to the diagnostic, and closing the failed connection takes at most 3 seconds.
+- The request deadline also covers sending the request. A tool call, resource read or subscription returns at the deadline even when a stdio server stops reading its input. If the client has already queued a tool call or resource read, a timeout tries to send its cancellation in the background for up to 2 seconds.
+- Startup handles a `server/discover` reply that arrives after the fallback to `initialize`. Only stdio reuses it to finish the handshake, as described in [Mount multiple servers](#mount-multiple-servers). When connection negotiation fails, a late `server/discover` error is added to its diagnostic, and closing the failed connection takes at most 3 seconds.
 - Stopping a stdio server allows 3 seconds in total for closing its transport and for the process to exit, then kills the process. Upstream waits for the transport to close without a time limit.
 - `search --help` reports a failed write to stdout as an error instead of panicking. Diagnostics from the shared VFS core ignore a closed stderr; the FUSE and virtio-fs adapters print as upstream.
 - A server that declares the skills extension with empty settings mounts with `directoryRead` treated as false. Upstream panics during discovery.
@@ -335,4 +338,6 @@ Copyright (c) 2026 OpenAI. mcpfs is licensed under the [Apache License, Version 
 
 The changes in mcpmount, including the Windows adapter, are copyright (c) 2026 Xopoko and are licensed under the same license.
 
-The Windows release executable `mcpmount.exe` statically links the [winfsp](https://crates.io/crates/winfsp) and [winfsp-sys](https://crates.io/crates/winfsp-sys) crates, which are licensed under GPL-3.0. That executable is therefore distributed under the GNU General Public License, version 3. Its complete source is this repository at the release tag, with dependencies pinned in `Cargo.lock`. The release zip includes the GPL text and the licenses of all Rust dependencies. `mcpfs.exe` does not link GPL code. WinFsp itself is installed separately under its own license.
+The Windows release executable `mcpmount.exe` statically links the [winfsp](https://crates.io/crates/winfsp) and [winfsp-sys](https://crates.io/crates/winfsp-sys) crates, which are licensed under GPL-3.0. That executable is therefore distributed under the GNU General Public License, version 3, in [LICENSE-GPL-3.0.txt](LICENSE-GPL-3.0.txt). Each [release](https://github.com/Xopoko/mcpmount/releases) offers `mcpmount-VERSION-source.zip` next to the Windows zip: the source at the release tag with every Rust dependency vendored, from which the executables are built offline as described in [Release build](docs/windows.md#release-build). `mcpmount.exe` and that source taken as a whole are distributed under GPL-3.0, and the mcpmount code in it keeps its Apache 2.0 license. Both zips include `THIRD-PARTY-NOTICES.txt` with the licenses of the Rust crates the executables are built from, and every vendored crate keeps its own license files in the source zip. The vendored `winfsp-sys` crate ships WinFsp DLLs, import libraries and headers, and that file links their WinFsp source release. `mcpfs.exe` does not link GPL code.
+
+WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos, [github.com/winfsp/winfsp](https://github.com/winfsp/winfsp). It is installed separately under its own license.
