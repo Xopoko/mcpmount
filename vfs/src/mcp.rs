@@ -38,7 +38,7 @@ use crate::tree::{
     DESCRIPTION, Entry, FRONTMATTER, Kind, MIME, NAME, Paths, Resource, Tree, add_resource,
     add_skill_file,
 };
-use crate::{ToolOutput, ToolStatus, report};
+use crate::{NamingPolicy, ToolOutput, ToolStatus, report};
 
 const SKILLS: &str = "io.modelcontextprotocol/skills";
 const WATCH_DEBOUNCE: Duration = Duration::from_millis(250);
@@ -660,7 +660,6 @@ fn catalog_resource<'a>(paths: &'a Paths, uri: &str) -> Option<&'a Entry> {
 
 struct SkillFile<'a> {
     descriptor: &'a Value,
-    root: &'a str,
     integrity: Option<(&'a str, u64)>,
     frontmatter: Option<&'a Value>,
     dynamic: bool,
@@ -670,6 +669,7 @@ struct SkillFile<'a> {
 struct SkillManifests<'a> {
     files: HashMap<&'a str, SkillFile<'a>>,
     dynamic_roots: Vec<&'a str>,
+    windows_roots: HashMap<&'a str, &'a str>,
 }
 
 impl<'a> SkillManifests<'a> {
@@ -678,7 +678,7 @@ impl<'a> SkillManifests<'a> {
     fn register(
         &mut self,
         uri: &'a str,
-        root: &'a str,
+        windows_root: Option<&'a str>,
         descriptor: &'a Value,
         integrity: Option<(&'a str, u64)>,
         budget: &CatalogBudget,
@@ -686,9 +686,12 @@ impl<'a> SkillManifests<'a> {
         match self.files.entry(uri) {
             std::collections::hash_map::Entry::Vacant(slot) => {
                 budget.charge(2 * size_of::<(&str, SkillFile)>())?;
+                if let Some(root) = windows_root {
+                    budget.charge(2 * size_of::<(&str, &str)>())?;
+                    self.windows_roots.insert(uri, root);
+                }
                 Ok(slot.insert(SkillFile {
                     descriptor,
-                    root,
                     integrity,
                     frontmatter: None,
                     dynamic: false,
@@ -711,7 +714,7 @@ impl<'a> SkillManifests<'a> {
         }
     }
 
-    fn collect(skills: &'a [Value], budget: &CatalogBudget) -> Result<Self> {
+    fn collect(skills: &'a [Value], budget: &CatalogBudget, naming: NamingPolicy) -> Result<Self> {
         let mut result = Self::default();
         for skill in skills {
             let uri = skill["uri"].as_str().context("skill missing entry URI")?;
@@ -722,6 +725,7 @@ impl<'a> SkillManifests<'a> {
                 root.contains(':') && !root.ends_with('/'),
                 "invalid skill URI"
             );
+            let windows_root = (naming == NamingPolicy::Windows).then_some(root);
             match skill.get("resources") {
                 Some(Value::Array(files)) => {
                     let mut has_entry = false;
@@ -745,13 +749,19 @@ impl<'a> SkillManifests<'a> {
                                     .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)),
                             "invalid skill digest"
                         );
-                        result.register(file_uri, root, file, Some((digest, size)), budget)?;
+                        result.register(
+                            file_uri,
+                            windows_root,
+                            file,
+                            Some((digest, size)),
+                            budget,
+                        )?;
                         has_entry |= file_uri == uri;
                     }
                     ensure!(has_entry, "skill manifest omits {uri}");
                 }
                 Some(Value::String(mode)) if mode == "dynamic" => {
-                    let file = result.register(uri, root, &Value::Null, None, budget)?;
+                    let file = result.register(uri, windows_root, &Value::Null, None, budget)?;
                     if !file.dynamic {
                         file.dynamic = true;
                         budget.charge(2 * size_of::<&str>())?;
@@ -772,6 +782,7 @@ fn project_skill_file(
     uri: &str,
     file: SkillFile<'_>,
     directory_entry: Option<Entry>,
+    windows_root: Option<&str>,
 ) -> Result<()> {
     let catalog_entry = catalog_resource(paths, uri);
     let mut entry = match (directory_entry, catalog_entry) {
@@ -816,7 +827,7 @@ fn project_skill_file(
             .attrs
             .insert(FRONTMATTER, paths.json_bytes(frontmatter)?);
     }
-    add_skill_file(paths, uri, entry, Some(file.root))
+    add_skill_file(paths, uri, entry, windows_root)
 }
 
 async fn add_skills(
@@ -825,18 +836,16 @@ async fn add_skills(
     skills: &[Value],
     directory_read: bool,
 ) -> Result<()> {
-    let SkillManifests {
-        mut files,
-        dynamic_roots,
-    } = SkillManifests::collect(skills, &paths.bytes)?;
+    let mut manifests = SkillManifests::collect(skills, &paths.bytes, paths.naming())?;
     if directory_read {
         let mut listed = HashSet::new();
-        for root in dynamic_roots {
-            read_skill_tree(client, paths, root, &mut listed, &mut files).await?;
+        for root in std::mem::take(&mut manifests.dynamic_roots) {
+            read_skill_tree(client, paths, root, &mut listed, &mut manifests).await?;
         }
     }
-    for (uri, file) in files {
-        project_skill_file(paths, uri, file, None)?;
+    for (uri, file) in manifests.files {
+        let windows_root = manifests.windows_roots.get(uri).copied();
+        project_skill_file(paths, uri, file, None, windows_root)?;
     }
     Ok(())
 }
@@ -846,7 +855,7 @@ async fn read_skill_tree(
     paths: &mut Paths,
     root: &str,
     listed: &mut HashSet<String>,
-    manifests: &mut HashMap<&str, SkillFile<'_>>,
+    manifests: &mut SkillManifests<'_>,
 ) -> Result<()> {
     const CONCURRENT_DIRECTORIES: usize = 8;
     let uri_storage = |uri: &str| size_of::<String>().saturating_add(uri.len());
@@ -904,8 +913,11 @@ async fn read_skill_tree(
                     paths.bytes.charge(uri_storage(uri))?;
                     dirs.push(uri.to_owned());
                 }
-                match manifests.remove(uri) {
-                    Some(file) => project_skill_file(paths, uri, file, Some(entry))?,
+                match manifests.files.remove(uri) {
+                    Some(file) => {
+                        let windows_root = manifests.windows_roots.remove(uri);
+                        project_skill_file(paths, uri, file, Some(entry), windows_root)?;
+                    }
                     None => add_skill_file(paths, uri, entry, Some(root))?,
                 }
             }
@@ -1835,7 +1847,26 @@ mod tests {
     }
 
     #[test]
+    fn posix_skill_manifest_uses_upstream_budget() {
+        let entry = "skill://manual/SKILL.md";
+        let digest = format!("sha256:{:064}", 0);
+        let skills = [
+            json!({"uri": entry, "resources": [
+                {"uri": entry, "digest": digest, "size": 3},
+                {"uri": "skill://manual/guide.txt", "digest": digest, "size": 7},
+            ]}),
+            json!({"uri": "skill://dynamic/SKILL.md", "resources": "dynamic"}),
+        ];
+        type UpstreamFile<'a> = (&'a Value, Option<(&'a str, u64)>, Option<&'a Value>, bool);
+        let upstream_charge = 3 * 2 * size_of::<(&str, UpstreamFile)>() + 2 * size_of::<&str>();
+        let budget = CatalogBudget::with_limit(upstream_charge);
+        SkillManifests::collect(&skills, &budget, NamingPolicy::Posix).unwrap();
+        assert_eq!(budget.remaining(), 0);
+    }
+
+    #[test]
     fn overlapping_manifests_validate_each_owner_and_retain_only_its_frontmatter() {
+        let naming = NamingPolicy::Posix;
         let owner = "skill://team/SKILL.md";
         let nested = "skill://team/ops/SKILL.md";
         let digest = format!("sha256:{:064}", 0);
@@ -1845,7 +1876,8 @@ mod tests {
         let skill = json!({"uri": nested, "frontmatter": "first", "resources": [&nested_file]});
         let updated = json!({"uri": nested, "frontmatter": "latest", "resources": "dynamic"});
         let skills = [skill.clone(), updated, parent.clone()];
-        let manifests = SkillManifests::collect(&skills, &CatalogBudget::default()).unwrap();
+        let manifests =
+            SkillManifests::collect(&skills, &CatalogBudget::default(), naming).unwrap();
         assert_eq!(manifests.files.len(), 2);
         assert_eq!(manifests.files[nested].frontmatter, Some(&json!("latest")));
         assert_eq!(
@@ -1862,7 +1894,7 @@ mod tests {
             let single = json!({"uri": nested, "resources": [&nested_file, &conflicting]});
             let other = json!({"uri": nested, "resources": [&conflicting]});
             for skills in [vec![single], vec![parent.clone(), other]] {
-                let error = SkillManifests::collect(&skills, &CatalogBudget::default())
+                let error = SkillManifests::collect(&skills, &CatalogBudget::default(), naming)
                     .err()
                     .unwrap();
                 assert!(error.to_string().contains("conflicting skill manifests"));
@@ -1870,7 +1902,7 @@ mod tests {
         }
         // A different manifest listing this entry cannot satisfy its owner's requirement.
         let missing = json!({"uri": nested, "resources": []});
-        let error = SkillManifests::collect(&[parent, missing], &CatalogBudget::default())
+        let error = SkillManifests::collect(&[parent, missing], &CatalogBudget::default(), naming)
             .err()
             .unwrap();
         assert!(error.to_string().contains("skill manifest omits"));

@@ -1,15 +1,29 @@
 #!/usr/bin/env bash
 # Modified in mcpmount, a project based on openai/mcpfs.
 set -euo pipefail
-if (( $# < 2 )); then
-  echo 'usage: mount SERVER_URI MOUNTPOINT [--resource URI]... [-- PROGRAM ARG...]' >&2
-  echo '       mount MOUNTPOINT --server NAME URI [OPTIONS...] [--server NAME URI ...]' >&2
+# Print the mountpoint the way parse_mount in vfs/src/session.rs reads the arguments.
+mountpoint() {
+  if [[ ${2-} != --server && ${1-} == --request-timeout ]]; then
+    (( $# >= 2 )) || return 1
+    shift 2
+  fi
+  (( $# >= 2 )) || return 1
+  local first=$1
+  shift
+  if [[ $1 == --request-timeout && ${2-} != -- && ${2-} != --resource && ${3-} == --server ]]; then
+    shift 2
+  fi
+  if [[ $1 == --server ]]; then
+    printf '%s\n' "$first"
+  else
+    printf '%s\n' "$1"
+  fi
+}
+if ! dir=$(mountpoint "$@"); then
+  echo 'usage: mount [--request-timeout SECONDS] SERVER_URI MOUNTPOINT [--resource URI]... [-- PROGRAM ARG...]' >&2
+  echo '       mount MOUNTPOINT [--request-timeout SECONDS] --server NAME URI [OPTIONS...] [--server NAME URI ...]' >&2
   exit 2
 fi
+mkdir -p -- "$dir"
 root=$(cd -- "$(dirname -- "$0")/.." && pwd)
-if [[ $2 == --server ]]; then
-  mkdir -p -- "$1"
-else
-  mkdir -p -- "$2"
-fi
 exec cargo run --manifest-path "$root/Cargo.toml" --locked -p mcpfs-fusefs -- mount "$@"

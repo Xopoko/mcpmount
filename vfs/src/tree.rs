@@ -279,6 +279,10 @@ impl Paths {
             .collect())
     }
 
+    pub(crate) fn naming(&self) -> NamingPolicy {
+        self.naming
+    }
+
     pub(crate) fn json_bytes(&self, value: &Value) -> Result<Vec<u8>> {
         self.bytes
             .write_bytes(|out| Ok(serde_json::to_writer(out, value)?))
