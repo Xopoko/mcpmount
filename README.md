@@ -1,3 +1,5 @@
+> Modified in mcpmount, a project based on openai/mcpfs. It is not affiliated with or endorsed by OpenAI.
+
 # mcpfs
 
 Expose one or more MCP servers as a read-only filesystem. Mount it locally with Linux FUSE or serve it to a Linux guest over vhost-user virtio-fs. Open resource and skill files with normal Unix tools. Run each mounted tool as a shell command with named options or JSON input.

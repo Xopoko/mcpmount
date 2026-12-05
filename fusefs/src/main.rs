@@ -1,3 +1,4 @@
+// Modified in mcpmount, a project based on openai/mcpfs.
 mod fs;
 
 use std::ffi::OsString;

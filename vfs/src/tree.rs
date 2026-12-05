@@ -1,3 +1,4 @@
+// Modified in mcpmount, a project based on openai/mcpfs.
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::path::Path;

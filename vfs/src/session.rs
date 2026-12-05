@@ -1,3 +1,4 @@
+// Modified in mcpmount, a project based on openai/mcpfs.
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::path::Path;

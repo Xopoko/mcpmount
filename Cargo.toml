@@ -1,3 +1,4 @@
+# Modified in mcpmount, a project based on openai/mcpfs.
 [workspace]
 members = ["fusefs", "ioctl", "vfs", "virtiofs"]
 resolver = "3"
