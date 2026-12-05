@@ -1,14 +1,18 @@
-> Modified in mcpmount, a project based on openai/mcpfs. It is not affiliated with or endorsed by OpenAI.
+# mcpfs-windows
 
-# mcpfs
+A native Windows port of [openai/mcpfs](https://github.com/openai/mcpfs). It mounts MCP servers as a read-only folder through [WinFsp](https://winfsp.dev/). Each tool becomes an `.exe` that you can run from PowerShell, cmd.exe or Git Bash, pipe into `jq` or call in a loop, so an agent reads only the part of a result it needs.
 
-Expose one or more MCP servers as a read-only filesystem. Mount it locally with Linux FUSE or serve it to a Linux guest over vhost-user virtio-fs. Open resource and skill files with normal Unix tools. Run each mounted tool as a shell command with named options or JSON input.
+This is an independent fork. It is not affiliated with or endorsed by OpenAI. Linux support stays as upstream apart from the shared fixes listed in [Changes from upstream](#changes-from-upstream). The sections after Windows are adapted from the upstream documentation.
+
+mcpfs exposes one or more MCP servers as a read-only filesystem. Upstream mounts it locally with Linux FUSE or serves it to a Linux guest over vhost-user virtio-fs. Open resource and skill files with normal tools. Run each mounted tool as a shell command with named options or JSON input.
 
 **mcpfs is a developer demo and is not production ready. Only use it with MCP servers you trust.** Mounting a server processes its catalog immediately, before you open a file or run a tool. A slow or faulty server can delay startup for every server on the same mount.
 
 ## Windows
 
-Install the [WinFsp 2.x runtime](https://winfsp.dev/), stable Rust with the MSVC toolchain, Visual Studio C++ Build Tools, and LLVM. Build both executables and keep them in the same directory.
+Install the [WinFsp 2.x runtime](https://winfsp.dev/rel/). Download the zip for Windows x64 from [Releases](../../releases), unpack it, and keep `mcpfs-winfsp.exe` and `mcpfs.exe` in the same directory. The commands below use the paths of a source build; with a release, use the unpacked directory instead of `.\target\release`.
+
+To build from source, also install stable Rust with the MSVC toolchain, Visual Studio C++ Build Tools, and LLVM. Build both executables and keep them in the same directory.
 
 ```powershell
 $env:LIBCLANG_PATH = 'C:\Program Files\LLVM\bin'
@@ -68,13 +72,13 @@ For positional JSON, PowerShell 7 accepts `'{"foo":17}'`. Windows PowerShell 5.1
 
 ## Build
 
-From the repository root on Linux, build all three binaries with Rust and Cargo. The TLS backend needs a C compiler, `pkg-config`, and OpenSSL development headers.
+From the repository root on Linux, build the binaries with Rust and Cargo. The TLS backend needs a C compiler, `pkg-config`, and OpenSSL development headers.
 
 ```sh
 cargo build --workspace --locked --release
 ```
 
-The binaries are `target/release/mcpfs-fusefs` (local mounts), `target/release/mcpfs-virtiofs` (VM backend), and `target/release/mcpfs` (guest helper).
+The binaries are `target/release/mcpfs-fusefs` (local mounts), `target/release/mcpfs-virtiofs` (VM backend), and `target/release/mcpfs` (guest helper). The workspace also builds `mcpfs-winfsp`, which on Linux only prints that it is Windows only.
 
 ## Examples
 
@@ -131,9 +135,9 @@ target/release/mcpfs-fusefs mount /tmp/mcp \
   --server local stdio:// --command /path/to/mcp-server
 ```
 
-If a slow stdio server rejects `initialize`, the client waits up to 30 seconds for the outstanding `server/discover` reply and uses a successful reply to establish the session within the 120-second startup deadline.
+The client first sends `server/discover` and falls back to `initialize` after 10 seconds without a reply. If a stdio server then rejects `initialize` with an error for that request, the client waits up to 30 seconds for the outstanding `server/discover` reply. A successful reply establishes the session on the same connection within the 120-second startup deadline.
 
-Use `--request-timeout SECONDS` before the positional mount arguments or before the stdio command to set the deadline for each resource read and tool call. The default is 5 seconds and fractional values are accepted.
+Use `--request-timeout SECONDS` before the positional mount arguments, after the mountpoint in the named form, or before the stdio command to set the deadline for each resource read and tool call. The default is 5 seconds and fractional values are accepted.
 
 Repeat `--server NAME URI` to add a server. Put its `--resource URI` and `--bearer-token-env VAR` options before `--command`. For stdio, `--command` takes the program and its arguments up to the next `--server`. In a named mount, HTTP bearer tokens come from each server's explicit `--bearer-token-env` option.
 
@@ -171,7 +175,8 @@ For a resource whose size is learned on open, guest programs that use `sendfile`
 - `mcpfs-fusefs` adapts the VFS to a local Linux FUSE mount.
 - `mcpfs-virtiofs` adapts the VFS to guest filesystem requests on vhost-user queues.
 - `mcpfs-vfs` owns MCP sessions, the namespace, resource and skill caches, open file handles, and tool result selection.
-- `mcpfs-ioctl` maps the VFS to the Linux tool invocation ABI used by both adapters.
+- `mcpfs-ioctl` maps the VFS to the Linux tool invocation ABI used by both adapters, and to the DeviceIoControl ABI on Windows.
+- `mcpfs-winfsp` adapts the VFS to a WinFsp mount on Windows.
 
 ## Files and names
 
@@ -261,7 +266,7 @@ Help is embedded in each script as literal data. Bash builtins handle help and s
 | RUN | `_IO('M', 0x71)` | Seal the arguments and resolve one invocation. Returns 1 for JSON success, 2 for a tool or RPC error, and 3 for verbatim text encoded as a JSON string. Older daemons return 0 with the status in the result JSON. |
 | NEXT | `_IOR('M', 0x72, char[4096])` | Read the next framed chunk of compact JSON. A zero length means EOF. |
 
-The kernel copies fixed-size frames between the helper and daemon. Arguments are limited to 8 MiB. Results span as many frames as needed. Independent opens have independent state. Reading or inspecting a script never invokes its tool. mcpfs starts cancelling an MCP resource read or tool call after five seconds without a response. A timed-out tool may already have changed remote state. Streamable HTTP limits each JSON response body and SSE event to 16 MiB.
+The kernel copies fixed-size frames between the helper and daemon. Arguments are limited to 8 MiB. Results span as many frames as needed. Independent opens have independent state. Reading or inspecting a script never invokes its tool. mcpfs starts cancelling an MCP resource read or tool call after the request timeout, 5 seconds by default, without a response. Cancellation is best effort: a timed-out tool may already have changed remote state, and a server that resumes reading may still run it. Streamable HTTP limits each JSON response body and SSE event to 16 MiB.
 
 Tool invocations and resource fetches run independently of the FUSE request dispatcher. Directory listings, metadata, and reads from open files can proceed while an MCP request is pending. The server determines how it handles concurrent requests.
 
@@ -283,6 +288,34 @@ The virtio-fs integration test sends filesystem operations and a tool invocation
 cargo test --locked -p mcpfs-fusefs --test linux_mount -- --ignored
 ```
 
+On Windows, the same workspace commands run the portable tests. The live WinFsp test needs the WinFsp runtime, Python 3.11 and Git Bash.
+
+```powershell
+cargo test --locked -p mcpfs-winfsp --test windows_mount -- --ignored
+```
+
+## Changes from upstream
+
+Windows only:
+
+- `mcpfs-winfsp` mounts servers on a drive letter or a new directory. `mcpfs-winfsp unmount PID` stops a mount started in the background.
+- `mcpfs.exe` is the tool and search shim. Tools run through the DeviceIoControl ABI described in [docs/windows.md](docs/windows.md).
+- Names are made safe for Windows. Stdio servers are found through `PATH` and `PATHEXT` and run in a Job Object, so the whole process tree stops on unmount.
+
+Shared code, which also changes Linux:
+
+- Every mount command and `scripts/mount` accept `--request-timeout SECONDS`. The default stays 5 seconds. A missing, invalid or repeated value is rejected.
+- The request deadline also covers sending the request. A tool call, resource read or subscription returns at the deadline even when a stdio server stops reading its input. The cancellation is sent in the background.
+- Startup handles a `server/discover` reply that arrives after the fallback to `initialize`. Only stdio reuses it to finish the handshake, as described in [Mount multiple servers](#mount-multiple-servers). A late `server/discover` error is added to the startup diagnostic, and a server that fails to start is closed within 3 seconds.
+- Stopping a stdio server uses one 3-second deadline for closing its transport and waiting for the process.
+- `search` reports a failed write to stdout as an error instead of panicking. Daemon messages ignore a closed stderr.
+- `.gitattributes` checks out text files with LF line endings, so the bash scripts also work from a Windows checkout.
+- The test MCP server has extra modes behind explicit flags.
+
+Modified upstream source and manifest files carry a one-line notice. `Cargo.lock` is generated, and this README describes its own changes.
+
 ## License
 
 Copyright (c) 2026 OpenAI. mcpfs is licensed under the [Apache License, Version 2.0](LICENSE).
+
+The Windows port and the changes listed above are copyright (c) 2026 Xopoko and are licensed under the same license.
