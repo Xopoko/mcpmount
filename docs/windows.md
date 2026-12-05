@@ -1,15 +1,15 @@
-# mcpfs on Windows
+# mcpmount on Windows
 
-This fork adds a native Windows adapter built on [WinFsp](https://winfsp.dev/). The Linux adapters (FUSE and virtio-fs) use the upstream layout, scripts and ioctl ABI.
+mcpmount adds a native Windows adapter built on [WinFsp](https://winfsp.dev/) to the openai/mcpfs code. The Linux adapters (FUSE and virtio-fs) use the upstream layout, scripts and ioctl ABI.
 
 ## Pieces
 
 | Piece | Linux | Windows |
 | --- | --- | --- |
-| Filesystem adapter | `mcpfs-fusefs`, `mcpfs-virtiofs` | `mcpfs-winfsp` (crate `winfsp/`) |
+| Filesystem adapter | `mcpfs-fusefs`, `mcpfs-virtiofs` | `mcpmount` (crate `winfsp/`) |
 | Tool file | Bash script that calls the helper | `tools\<name>.exe`: a link to the installed shim under each published name |
 | Tool invocation | `ioctl` APPEND / RUN / NEXT on the opened script | `DeviceIoControl` DESCRIBE / APPEND / RUN / WAIT / NEXT on the opened link |
-| Helper / shim | `mcpfs` helper, or the adapter binary itself | `mcpfs.exe` (root crate), located next to `mcpfs-winfsp.exe` |
+| Helper / shim | `mcpfs` helper, or the adapter binary itself | `mcpfs.exe` (root crate), located next to `mcpmount.exe` |
 | Names | POSIX naming | POSIX naming plus Windows escaping |
 
 The platform-independent core (`mcpfs-vfs`: MCP sessions, discovery, catalog, caches, search index, tool result selection) is shared.
@@ -17,12 +17,12 @@ The platform-independent core (`mcpfs-vfs`: MCP sessions, discovery, catalog, ca
 ## Mounting
 
 ```powershell
-mcpfs-winfsp mount https://developers.openai.com/mcp M:
-mcpfs-winfsp mount M: --server docs https://developers.openai.com/mcp --server local stdio:// --command python server.py
+mcpmount mount https://developers.openai.com/mcp M:
+mcpmount mount M: --server docs https://developers.openai.com/mcp --server local stdio:// --command python server.py
 ```
 
 - The mountpoint is a free drive letter (`M:`) or a directory path on a local NTFS volume that does not exist yet and whose parent exists. WinFsp creates and removes the directory.
-- The mount is read-only and runs in the foreground. Ctrl+C, closing the console, or running `mcpfs-winfsp unmount PID` in the same Windows session requests an orderly unmount. The stop pipe accepts requests from the mounting user. The client retries a busy or disconnected pipe within a two-second deadline and verifies the server PID on each connection. Shutdown cancels discovery or running calls, allows up to one second for tool handles to close, and closes MCP sessions. The adapter queues its readiness message and PID for stderr. A reported write failure triggers cleanup. An unread stderr pipe can delay or drop diagnostics while filesystem operations and shutdown continue. WinFsp removes the volume if the daemon is forcibly terminated.
+- The mount is read-only and runs in the foreground. Ctrl+C, closing the console, or running `mcpmount unmount PID` in the same Windows session requests an orderly unmount. The stop pipe accepts requests from the mounting user. The client retries a busy or disconnected pipe within a two-second deadline and verifies the server PID on each connection. Shutdown cancels discovery or running calls, allows up to one second for tool handles to close, and closes MCP sessions. The adapter queues its readiness message and PID for stderr. A reported write failure triggers cleanup. An unread stderr pipe can delay or drop diagnostics while filesystem operations and shutdown continue. WinFsp removes the volume if the daemon is forcibly terminated.
 - Arguments after the mountpoint are the same as on Linux and are parsed by the shared `parse_mount`. `--request-timeout SECONDS` sets the per-request timeout for `resources/read` and `tools/call` on every adapter. The default is 5 seconds. Put the flag before the positional mount arguments or among the mount options before a stdio command. In the named form it can also go between the mountpoint and the first `--server`. A timeout result is returned at the deadline, with up to two seconds of background waiting for the cancellation notification.
 - The security descriptor grants the mounting user read and execute access and SYSTEM read access. An OWNER RIGHTS entry keeps opens with `MAXIMUM_ALLOWED` read-only.
 - Stdio servers are resolved on Windows through `PATH` and `PATHEXT`, so `npx`, `uvx` and other `.cmd` launchers work. `PATHEXT` also applies to an explicit path without an extension. Batch launcher paths preserve literal percent signs. Child processes start without a console window and run in a kill-on-close Job Object. Shutdown terminates the whole job if the stdio process takes more than three seconds to exit gracefully.
@@ -79,9 +79,9 @@ The build requires Rust stable with the MSVC toolchain, Visual Studio C++ build 
 
 ```powershell
 $env:LIBCLANG_PATH = 'C:\Program Files\LLVM\bin'
-cargo build --locked --release -p mcpfs-winfsp -p mcpfs
+cargo build --locked --release -p mcpmount -p mcpfs
 cargo test --workspace --locked
-cargo test -p mcpfs-winfsp --test windows_mount -- --ignored   # live WinFsp mount
+cargo test -p mcpmount --test windows_mount -- --ignored   # live WinFsp mount
 ```
 
 On Windows the FUSE and virtio-fs binaries compile to stubs that print an error. The WinFsp binary is a stub on other platforms. Run the upstream test suite on Linux.

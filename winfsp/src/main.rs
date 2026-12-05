@@ -21,7 +21,7 @@ fn main() -> ExitCode {
     match mount::run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            diagnostics::report_at_exit(format_args!("mcpfs-winfsp: {error:#}"));
+            diagnostics::report_at_exit(format_args!("mcpmount: {error:#}"));
             ExitCode::FAILURE
         }
     }
@@ -29,6 +29,6 @@ fn main() -> ExitCode {
 
 #[cfg(not(windows))]
 fn main() -> ExitCode {
-    eprintln!("mcpfs-winfsp: Windows only");
+    eprintln!("mcpmount: this release mounts only on Windows; on Linux use mcpfs-fusefs");
     ExitCode::FAILURE
 }

@@ -296,7 +296,7 @@ fn stop_pipe(pid: u32) -> String {
         unsafe { ProcessIdToSessionId(std::process::id(), &mut session) },
         0
     );
-    format!(r"\\.\pipe\mcpfs-winfsp-stop-{session}-{pid}")
+    format!(r"\\.\pipe\mcpmount-stop-{session}-{pid}")
 }
 
 #[test]

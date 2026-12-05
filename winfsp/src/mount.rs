@@ -31,9 +31,9 @@ use crate::security::{check, for_current_user, owned_handle};
 use crate::stop_pipe;
 
 const USAGE: &str = "\
-mcpfs-winfsp mount [--request-timeout SECONDS] SERVER_URI MOUNTPOINT [--resource URI]... [-- PROGRAM ARG...]
-mcpfs-winfsp mount [--request-timeout SECONDS] MOUNTPOINT --server NAME URI [--resource URI]... [--bearer-token-env VAR] [--command PROGRAM ARG...] [--server NAME URI ...]...
-mcpfs-winfsp unmount PID
+mcpmount mount [--request-timeout SECONDS] SERVER_URI MOUNTPOINT [--resource URI]... [-- PROGRAM ARG...]
+mcpmount mount [--request-timeout SECONDS] MOUNTPOINT --server NAME URI [--resource URI]... [--bearer-token-env VAR] [--command PROGRAM ARG...] [--server NAME URI ...]...
+mcpmount unmount PID
 
 MOUNTPOINT is a drive letter (M:) or a new directory inside an existing directory.
 The mount runs in the foreground. Press Ctrl+C or use unmount PID to stop it.
@@ -203,7 +203,7 @@ fn mount(args: &[OsString]) -> Result<()> {
             .context("opening the unmount pipe")?;
         let listener = runtime.spawn(async move {
             if let Err(error) = stop_pipe::serve(pipe, shutdown).await {
-                diagnostics::report(format_args!("mcpfs-winfsp: stop pipe: {error}"));
+                diagnostics::report(format_args!("mcpmount: stop pipe: {error}"));
                 shutdown.request();
             }
         });
@@ -244,7 +244,7 @@ fn mount(args: &[OsString]) -> Result<()> {
             let (failed, readiness_error) = std::sync::mpsc::sync_channel(1);
             diagnostics::report_result(
                 format_args!(
-                    "mcpfs-winfsp: mounted {} (PID {})",
+                    "mcpmount: mounted {} (PID {})",
                     path.display(),
                     std::process::id()
                 ),

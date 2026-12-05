@@ -1,23 +1,23 @@
-# mcpfs-windows
+# mcpmount
 
-A native Windows port of [openai/mcpfs](https://github.com/openai/mcpfs). It mounts MCP servers as a read-only folder through [WinFsp](https://winfsp.dev/). Each tool becomes an `.exe` that you can run from PowerShell, cmd.exe or Git Bash, pipe into `jq` or call in a loop, so an agent reads only the part of a result it needs.
+mcpmount mounts MCP servers as a read-only folder. Each tool becomes a command that you can run from a shell, pipe into `jq` or call in a loop, so an agent reads only the part of a result it needs. Resources and skills are ordinary files that you open with normal tools.
 
-This is an independent fork. It is not affiliated with or endorsed by OpenAI. Linux support stays as upstream apart from the shared fixes listed in [Changes from upstream](#changes-from-upstream). The sections after Windows are adapted from the upstream documentation.
+On Windows it mounts natively through [WinFsp](https://winfsp.dev/), and tools are `.exe` files that run from PowerShell, cmd.exe and Git Bash. On Linux it mounts with FUSE or serves a Linux guest over vhost-user virtio-fs. macOS support is planned; see the [Roadmap](#roadmap).
 
-mcpfs exposes one or more MCP servers as a read-only filesystem. Upstream mounts it locally with Linux FUSE or serves it to a Linux guest over vhost-user virtio-fs. Open resource and skill files with normal tools. Run each mounted tool as a shell command with named options or JSON input.
+mcpmount started as a Windows port of [openai/mcpfs](https://github.com/openai/mcpfs) and keeps its Linux adapters, invocation ABI and crate names. It is an independent project. It is not affiliated with or endorsed by OpenAI. Changes to the shared code, which also affect Linux, are listed in [Changes from upstream](#changes-from-upstream). The sections after the roadmap are adapted from the upstream documentation, where `mcpfs` names the upstream crates and commands that mcpmount keeps.
 
-**mcpfs is a developer demo and is not production ready. Only use it with MCP servers you trust.** Mounting a server processes its catalog immediately, before you open a file or run a tool. A slow or faulty server can delay startup for every server on the same mount.
+**mcpmount is early software and is not production ready. Only use it with MCP servers you trust.** Mounting a server processes its catalog immediately, before you open a file or run a tool. A slow or faulty server can delay startup for every server on the same mount.
 
 ## Windows
 
-Install the [WinFsp 2.x runtime](https://winfsp.dev/rel/). Download the zip for Windows x64 from [Releases](../../releases), unpack it, and keep `mcpfs-winfsp.exe` and `mcpfs.exe` in the same directory. The commands below use the paths of a source build; with a release, use the unpacked directory instead of `.\target\release`.
+Install the [WinFsp 2.x runtime](https://winfsp.dev/rel/). Download the zip for Windows x64 from [Releases](../../releases), unpack it, and keep `mcpmount.exe` and `mcpfs.exe` in the same directory. The commands below use the paths of a source build; with a release, use the unpacked directory instead of `.\target\release`.
 
 To build from source, also install stable Rust with the MSVC toolchain, Visual Studio C++ Build Tools, and LLVM. Build both executables and keep them in the same directory.
 
 ```powershell
 $env:LIBCLANG_PATH = 'C:\Program Files\LLVM\bin'
-cargo build --locked --release -p mcpfs-winfsp -p mcpfs
-.\target\release\mcpfs-winfsp.exe mount https://developers.openai.com/mcp M:
+cargo build --locked --release -p mcpmount -p mcpfs
+.\target\release\mcpmount.exe mount https://developers.openai.com/mcp M:
 ```
 
 Use a free drive letter or a new directory inside an existing directory on NTFS. The volume is read-only and the mount runs in the foreground. Press Ctrl+C to unmount. Run tools from a second terminal in the same Windows session.
@@ -36,7 +36,7 @@ Use `CreateNoWindow` in PowerShell to run the mount in the background without op
 
 ```powershell
 $start = [Diagnostics.ProcessStartInfo]::new()
-$start.FileName = (Resolve-Path '.\target\release\mcpfs-winfsp.exe').Path
+$start.FileName = (Resolve-Path '.\target\release\mcpmount.exe').Path
 $start.Arguments = 'mount stdio:// M: -- py -3.11 -X utf8 tests\mcp_server.py'
 $start.UseShellExecute = $false
 $start.CreateNoWindow = $true
@@ -70,6 +70,16 @@ In cmd.exe use `tools\foo.exe`. In Git Bash use `./tools/foo.exe`. In a local te
 
 For positional JSON, PowerShell 7 accepts `'{"foo":17}'`. Windows PowerShell 5.1 needs the inner quotes escaped when passing the argument to a native executable, as in `& 'M:\tools\do_stuff.exe' '{\"foo\":17}'` with the test server.
 
+## Roadmap
+
+- macOS support and one `mcpmount` command on every platform.
+- Tool calls over a local channel that works with every mount backend, and without a mount for CI and sandboxes.
+- Servers taken from the existing configuration of Claude Code, Codex and other MCP clients.
+- OAuth sign-in for remote servers.
+- Servers that start, restart and refresh their catalog independently, without a remount.
+- A read-only mode and tool allowlists.
+- A published benchmark of tokens and answer accuracy against tools in context.
+
 ## Build
 
 From the repository root on Linux, build the binaries with Rust and Cargo. The TLS backend needs a C compiler, `pkg-config`, and OpenSSL development headers.
@@ -78,11 +88,11 @@ From the repository root on Linux, build the binaries with Rust and Cargo. The T
 cargo build --workspace --locked --release
 ```
 
-The binaries are `target/release/mcpfs-fusefs` (local mounts), `target/release/mcpfs-virtiofs` (VM backend), and `target/release/mcpfs` (guest helper). The workspace also builds `mcpfs-winfsp`, which on Linux only prints that it is Windows only.
+The binaries are `target/release/mcpfs-fusefs` (local mounts), `target/release/mcpfs-virtiofs` (VM backend), and `target/release/mcpfs` (guest helper). The workspace also builds `mcpmount`, which in this release mounts only on Windows and on Linux points to `mcpfs-fusefs`.
 
 ## Examples
 
-To try mcpfs on a FUSE-capable host, run the single-server demo. It mounts the bundled Python fixture, reads a resource and a skill, invokes a tool, and unmounts on exit.
+To try the FUSE adapter on a Linux host, run the single-server demo. It mounts the bundled Python fixture, reads a resource and a skill, invokes a tool, and unmounts on exit.
 
 ```sh
 ./examples/fuse-single/run.sh
@@ -176,7 +186,7 @@ For a resource whose size is learned on open, guest programs that use `sendfile`
 - `mcpfs-virtiofs` adapts the VFS to guest filesystem requests on vhost-user queues.
 - `mcpfs-vfs` owns MCP sessions, the namespace, resource and skill caches, open file handles, and tool result selection.
 - `mcpfs-ioctl` maps the VFS to the Linux tool invocation ABI used by both adapters, and to the DeviceIoControl ABI on Windows.
-- `mcpfs-winfsp` adapts the VFS to a WinFsp mount on Windows.
+- `mcpmount` (directory `winfsp/`) adapts the VFS to a WinFsp mount on Windows.
 
 ## Files and names
 
@@ -291,14 +301,14 @@ cargo test --locked -p mcpfs-fusefs --test linux_mount -- --ignored
 On Windows, the same workspace commands run the portable tests. The live WinFsp test needs the WinFsp runtime, Python 3.11 and Git Bash.
 
 ```powershell
-cargo test --locked -p mcpfs-winfsp --test windows_mount -- --ignored
+cargo test --locked -p mcpmount --test windows_mount -- --ignored
 ```
 
 ## Changes from upstream
 
 Windows only:
 
-- `mcpfs-winfsp` mounts servers on a drive letter or a new directory. `mcpfs-winfsp unmount PID` stops a mount started in the background.
+- `mcpmount` mounts servers on a drive letter or a new directory. `mcpmount unmount PID` stops a mount started in the background.
 - `mcpfs.exe` is the tool and search shim. Tools run through the DeviceIoControl ABI described in [docs/windows.md](docs/windows.md).
 - Names are made safe for Windows. Stdio servers are found through `PATH` and `PATHEXT` and run in a Job Object, so the whole process tree stops on unmount.
 
@@ -319,4 +329,4 @@ Modified upstream source and manifest files carry a one-line notice. `Cargo.lock
 
 Copyright (c) 2026 OpenAI. mcpfs is licensed under the [Apache License, Version 2.0](LICENSE).
 
-The Windows port and the changes listed above are copyright (c) 2026 Xopoko and are licensed under the same license.
+The changes in mcpmount, including the Windows adapter, are copyright (c) 2026 Xopoko and are licensed under the same license.

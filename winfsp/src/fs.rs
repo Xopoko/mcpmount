@@ -55,7 +55,7 @@ const WRITE_ACCESS: u32 = FILE_WRITE_DATA
 pub fn volume_params() -> VolumeParams {
     let mut params = VolumeParams::new();
     params
-        .filesystem_name("MCPFS")
+        .filesystem_name("MCPMOUNT")
         .read_only_volume(true)
         .case_sensitive_search(false)
         .case_preserved_names(true)
@@ -530,7 +530,7 @@ impl FileSystemContext for Mount {
     fn get_volume_info(&self, out: &mut VolumeInfo) -> Result<()> {
         out.total_size = 1024 * 1024 * 1024;
         out.free_size = 0;
-        out.set_volume_label("mcpfs");
+        out.set_volume_label("mcpmount");
         Ok(())
     }
 

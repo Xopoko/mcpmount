@@ -1,13 +1,13 @@
 [package]
-name = "mcpfs-winfsp"
+name = "mcpmount"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Mount an MCP server with WinFsp"
+description = "Mount MCP servers as a folder with WinFsp"
 
 [[bin]]
-name = "mcpfs-winfsp"
+name = "mcpmount"
 path = "src/main.rs"
 test = false
 

@@ -25,7 +25,7 @@ fn name(pid: u32) -> io::Result<String> {
     let mut session = 0;
     // The session ID is derived from this process, so the endpoint stays session-local.
     unsafe { check(ProcessIdToSessionId(std::process::id(), &mut session))? };
-    Ok(format!(r"\\.\pipe\mcpfs-winfsp-stop-{session}-{pid}"))
+    Ok(format!(r"\\.\pipe\mcpmount-stop-{session}-{pid}"))
 }
 
 pub fn listen() -> Result<NamedPipeServer> {
@@ -118,7 +118,7 @@ async fn exchange(pid: u32, pipe: &str) -> Result<()> {
     let mut client = ClientOptions::new()
         .security_qos_flags(SECURITY_IDENTIFICATION)
         .open(pipe)
-        .with_context(|| format!("PID {pid} has no accessible mcpfs-winfsp stop pipe"))?;
+        .with_context(|| format!("PID {pid} has no accessible mcpmount stop pipe"))?;
     let mut actual_pid = 0;
     // Verify the identity of this open pipe before sending a stop request.
     unsafe {

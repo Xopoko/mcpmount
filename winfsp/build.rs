@@ -10,5 +10,5 @@ fn main() {
         _ => panic!("unsupported WinFsp architecture: {target}"),
     };
     println!("cargo:rustc-link-lib=dylib=delayimp");
-    println!("cargo:rustc-link-arg-bin=mcpfs-winfsp=/DELAYLOAD:winfsp-{arch}.dll");
+    println!("cargo:rustc-link-arg-bin=mcpmount=/DELAYLOAD:winfsp-{arch}.dll");
 }

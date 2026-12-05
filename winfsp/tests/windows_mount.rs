@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use windows_sys::Win32::Storage::FileSystem::{FILE_READ_ATTRIBUTES, GetLogicalDrives, WRITE_DAC};
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
-const ADAPTER: &str = env!("CARGO_BIN_EXE_mcpfs-winfsp");
+const ADAPTER: &str = env!("CARGO_BIN_EXE_mcpmount");
 const BASH: &str = r"C:\Program Files\Git\bin\bash.exe";
 static VOLUME_TEST: Mutex<()> = Mutex::new(());
 
@@ -526,7 +526,7 @@ fn unmount_rejects_an_endpoint_owned_by_a_different_pid() -> Result<()> {
     let mut session = 0;
     assert_ne!(unsafe { ProcessIdToSessionId(pid, &mut session) }, 0);
     let wrong_pid = pid + 1;
-    let path = format!(r"\\.\pipe\mcpfs-winfsp-stop-{session}-{wrong_pid}");
+    let path = format!(r"\\.\pipe\mcpmount-stop-{session}-{wrong_pid}");
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
