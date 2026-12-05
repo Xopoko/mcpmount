@@ -136,6 +136,8 @@ def dispatch(method, params):
             uris.extend([WATCH_READY, WATCH_UPDATE, *WATCH_SCAN])
         if "--large-resource" in sys.argv:
             uris.append("foo://a/large")
+        if "--wide-directory" in sys.argv:
+            uris.extend(f"foo://wide/entry_{n:04d}_{'x' * 72}" for n in range(520))
         return {**CACHE, "resources": [resource(uri) for uri in uris]}
     if method == "skills/list":
         if params.get("cursor") is None:

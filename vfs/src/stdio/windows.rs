@@ -35,18 +35,18 @@ fn resolve_in(
     }
     Err(io::Error::new(
         io::ErrorKind::NotFound,
-        format!("stdio program {} was not found on PATH", program.display()),
+        format!("stdio program {} was not found", program.display()),
     ))
 }
 
 #[cfg(windows)]
 pub(crate) fn resolve(program: &OsStr, removed: &[String]) -> io::Result<PathBuf> {
     let program = Path::new(program);
-    if program.is_absolute()
+    let qualified = program.is_absolute()
         || program
             .parent()
-            .is_some_and(|parent| !parent.as_os_str().is_empty())
-    {
+            .is_some_and(|parent| !parent.as_os_str().is_empty());
+    if qualified && program.extension().is_some() {
         return Ok(program.to_owned());
     }
     let from_env = |name| {
@@ -59,8 +59,11 @@ pub(crate) fn resolve(program: &OsStr, removed: &[String]) -> io::Result<PathBuf
             std::env::var_os(name)
         }
     };
-    let path = from_env("PATH").unwrap_or_default();
     let extensions = from_env("PATHEXT").unwrap_or_else(|| DEFAULT_PATHEXT.into());
+    if qualified {
+        return resolve_in(program, std::iter::once(PathBuf::new()), &extensions);
+    }
+    let path = from_env("PATH").unwrap_or_default();
     resolve_in(
         program,
         std::env::split_paths(&path).filter(|dir| !dir.as_os_str().is_empty()),
@@ -120,7 +123,13 @@ mod tests {
             DEFAULT_PATHEXT.as_ref(),
         )
         .unwrap();
-        let output = tokio::process::Command::new(executable)
+        let qualified = resolve(
+            directory.path().join("launcher").as_os_str(),
+            &["PATHEXT".into()],
+        )
+        .unwrap();
+        assert_eq!(qualified, executable);
+        let output = tokio::process::Command::new(qualified)
             .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
             .arg("two words")
             .output()

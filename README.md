@@ -6,6 +6,45 @@ Expose one or more MCP servers as a read-only filesystem. Mount it locally with 
 
 **mcpfs is a developer demo and is not production ready. Only use it with MCP servers you trust.** Mounting a server processes its catalog immediately, before you open a file or run a tool. A slow or faulty server can delay startup for every server on the same mount.
 
+## Windows
+
+Install the [WinFsp 2.x runtime](https://winfsp.dev/), stable Rust with the MSVC toolchain, Visual Studio C++ Build Tools, and LLVM. Build both executables and keep them in the same directory.
+
+```powershell
+$env:LIBCLANG_PATH = 'C:\Program Files\LLVM\bin'
+cargo build --locked --release -p mcpfs-winfsp -p mcpfs
+.\target\release\mcpfs-winfsp.exe mount https://developers.openai.com/mcp M:
+```
+
+Use a free drive letter or a new directory inside an existing directory on NTFS. The volume is read-only and the mount runs in the foreground. Press Ctrl+C to unmount. Run tools from a second terminal in the same Windows session.
+
+```powershell
+& 'M:\tools\search_openai_docs' --query 'Responses API streaming' --limit=1
+& 'M:\tools\list_api_endpoints' --help
+```
+
+```bash
+/m/tools/search_openai_docs --query 'Responses API streaming' --limit=1
+/m/tools/list_api_endpoints --help
+```
+
+Use `CreateNoWindow` in PowerShell to run the mount in the background without opening a console window.
+
+```powershell
+$start = [Diagnostics.ProcessStartInfo]::new()
+$start.FileName = (Resolve-Path '.\target\release\mcpfs-winfsp.exe').Path
+$start.Arguments = 'mount https://developers.openai.com/mcp M:'
+$start.UseShellExecute = $false
+$start.CreateNoWindow = $true
+$mount = [Diagnostics.Process]::Start($start)
+
+# To stop the mount:
+& $start.FileName unmount $mount.Id
+$mount.WaitForExit()
+```
+
+Tools and search use `.exe` files. Names are case-insensitive, Windows-reserved names and characters are escaped, and merged names use `~` between the server and the name. Extended-attribute metadata is unavailable on Windows. Run a tool with `--help` for its arguments. [Windows naming, mount options, and limits](docs/windows.md)
+
 ## Build
 
 From the repository root on Linux, build all three binaries with Rust and Cargo. The TLS backend needs a C compiler, `pkg-config`, and OpenSSL development headers.

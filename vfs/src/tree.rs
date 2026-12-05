@@ -796,14 +796,17 @@ impl Tree {
     pub(crate) fn child(&self, node: &Node, name: &str) -> Option<u64> {
         match self.naming {
             NamingPolicy::Posix => node.child(name),
-            NamingPolicy::Windows => {
-                let index = node
-                    .children
-                    .binary_search_by(|(key, _)| windows_names::cmp(key, name))
-                    .ok()?;
-                Some(node.children[index].1)
-            }
+            NamingPolicy::Windows => Self::windows_child(node, name).map(|(_, ino)| ino),
         }
+    }
+
+    pub(crate) fn windows_child<'a>(node: &'a Node, name: &str) -> Option<(&'a str, u64)> {
+        let index = node
+            .children
+            .binary_search_by(|(key, _)| windows_names::cmp(key, name))
+            .ok()?;
+        let (published, ino) = &node.children[index];
+        Some((published, *ino))
     }
 
     fn clone_windows_tool(&mut self, parent: u64, original: u64, name: &str) -> Result<u64> {

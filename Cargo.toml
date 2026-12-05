@@ -1,6 +1,6 @@
 # Modified in mcpmount, a project based on openai/mcpfs.
 [workspace]
-members = ["fusefs", "ioctl", "vfs", "virtiofs"]
+members = ["fusefs", "ioctl", "vfs", "virtiofs", "winfsp"]
 resolver = "3"
 
 [workspace.package]

@@ -319,6 +319,16 @@ impl Vfs {
         self.attr(ino, None)
     }
 
+    /// Resolve a component and return the spelling published by the Windows mount.
+    #[cfg(windows)]
+    pub fn lookup_windows(&self, parent: u64, name: &str) -> Result<(&str, u64), FsError> {
+        let dir = self.node(parent)?;
+        if FileKind::of(dir) != FileKind::Directory {
+            return Err(FsError::NotDirectory);
+        }
+        Tree::windows_child(dir, name).ok_or(FsError::NotFound)
+    }
+
     pub fn attr(&self, ino: u64, fh: Option<u64>) -> Result<Attr, FsError> {
         let node = self.node(ino)?;
         let (perm, size, modified) = match &node.entry.kind {

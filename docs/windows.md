@@ -21,11 +21,11 @@ mcpfs-winfsp mount https://developers.openai.com/mcp M:
 mcpfs-winfsp mount M: --server docs https://developers.openai.com/mcp --server local stdio:// --command python server.py
 ```
 
-- The mountpoint is a drive letter (`M:`) or a directory path that does not exist yet and whose parent exists. WinFsp creates and removes the directory.
-- The mount is read-only and runs in the foreground. Ctrl+C (or ending the process) unmounts it and closes the MCP sessions.
+- The mountpoint is a free drive letter (`M:`) or a directory path on a local NTFS volume that does not exist yet and whose parent exists. WinFsp creates and removes the directory.
+- The mount is read-only and runs in the foreground. Ctrl+C, closing the console, or running `mcpfs-winfsp unmount PID` in the same Windows session requests an orderly unmount and closes the MCP sessions. The adapter prints its PID when the mount is ready. If Windows forcibly terminates the process, WinFsp removes the mount, and the adapter cannot run MCP session shutdown.
 - Arguments after the mountpoint are the same as on Linux and are parsed by the shared `parse_mount`. `--request-timeout SECONDS` sets the per-request timeout for `resources/read` and `tools/call` on every adapter. The default is 5 seconds. The flag may precede the positional mount arguments or appear among the mount options before a stdio command.
-- Only the mounting user may access the volume. The security descriptor grants that user read and execute access, and SYSTEM read access.
-- Stdio servers are resolved on Windows through `PATH` and `PATHEXT`, so `npx`, `uvx` and other `.cmd` launchers work. Child processes start without a console window.
+- The security descriptor grants the mounting user read and execute access and SYSTEM read access.
+- Stdio servers are resolved on Windows through `PATH` and `PATHEXT`, so `npx`, `uvx` and other `.cmd` launchers work. `PATHEXT` also applies to an explicit path without an extension. Child processes start without a console window.
 
 ## Layout and names
 
@@ -41,11 +41,11 @@ The layout matches Linux: `search`, `tools\`, `resources\`, `skills\`, per-serve
 
 ## Files
 
-- Directories have the `DIRECTORY` attribute. Files have `READONLY`. `IndexNumber` is the VFS inode.
+- Directories have the `DIRECTORY` attribute. Files have `READONLY`. `IndexNumber` is the VFS inode. Mutation callbacks return `STATUS_MEDIA_WRITE_PROTECTED`. Windows can reject requests earlier through the volume ACL.
 - Opening a resource or skill file for data access (`FILE_READ_DATA`, `FILE_EXECUTE`) fetches its bytes like a Linux open, and the handle keeps its own snapshot. An open that asks only for attributes or security (`ls -l`, `dir`, `Get-Item`) must not contact the MCP server. It reports the listed or last observed size.
-- Resource and skill files are opened non-cached, so every handle reads its own snapshot. Tool images are immutable and cached, which Windows needs to map and execute them.
-- File-info caching is off (`FileInfoTimeout = 0`), so sizes learned on open are visible immediately.
-- Blocking work in WinFsp callbacks (resource fetch on open, `WAIT`) is limited by semaphores. Their total stays below the dispatcher thread count, so listings and metadata keep working while MCP requests are pending.
+- Every resource and skill handle reads its own snapshot. Tool images share one immutable copy of the shim in memory. Windows can map and execute the images using image sections.
+- File-info caching is off (`FileInfoTimeout = 0`), so sizes learned on open are visible immediately. WinFsp also disables ordinary Windows file-data caching for the whole volume when this timeout is zero.
+- Blocking resource opens and `WAIT` each have six slots on a 16-thread dispatcher, leaving threads for listings and metadata. A resource open that finds all its slots busy returns `STATUS_DEVICE_BUSY`. The mount allows 8192 open data handles, 256 MiB of resource snapshots, and 64 MiB of buffered tool arguments and results in total.
 
 ## Tool invocation ABI
 
@@ -72,13 +72,13 @@ The shim opens its own image with `GENERIC_READ` (`GetModuleFileNameW`), and the
 
 ## Build and test
 
-Requirements: Rust stable with the MSVC toolchain, Visual Studio C++ build tools, WinFsp 2.x, and LLVM (`LIBCLANG_PATH`, for `winfsp-sys` bindgen).
+The build requires Rust stable with the MSVC toolchain, Visual Studio C++ build tools, the WinFsp 2.x runtime, and LLVM (`LIBCLANG_PATH`, for `winfsp-sys` bindgen). The Rust bindings supply the headers and import library. The adapter loads the runtime from the Windows installation, so WinFsp does not have to be on `PATH`. The live test uses Python 3.11 and Git Bash.
 
 ```powershell
 $env:LIBCLANG_PATH = 'C:\Program Files\LLVM\bin'
-cargo build --workspace --release
-cargo test --workspace
+cargo build --locked --release -p mcpfs-winfsp -p mcpfs
+cargo test --workspace --locked
 cargo test -p mcpfs-winfsp --test windows_mount -- --ignored   # live WinFsp mount
 ```
 
-On Windows the FUSE and virtio-fs binaries compile to stubs that print an error. On Linux nothing changes. Run the upstream test suite there to check it.
+On Windows the FUSE and virtio-fs binaries compile to stubs that print an error. The WinFsp binary is a stub on other platforms. Run the upstream test suite on Linux.
