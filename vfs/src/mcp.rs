@@ -1,4 +1,5 @@
 // Modified in mcpmount, a project based on openai/mcpfs.
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::sync::Arc;
@@ -8,24 +9,26 @@ use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use rmcp::ClientHandler;
 use rmcp::model::{
-    CallToolRequest, CallToolRequestParams, ClientRequest, ContentBlock, CustomRequest,
-    ListResourcesRequest, ListToolsRequest, PaginatedRequestParams, ProtocolVersion,
-    ReadResourceRequest, ReadResourceRequestParams, ReadResourceResult, ResourceContents,
-    ResourceUpdatedNotificationParam, ServerNotification, ServerResult, SubscribeRequestParams,
+    CallToolRequest, CallToolRequestParams, ClientJsonRpcMessage, ClientRequest, ContentBlock,
+    CustomRequest, DiscoverResult, ErrorData, JsonRpcError, ListResourcesRequest, ListToolsRequest,
+    PaginatedRequestParams, ProtocolVersion, ReadResourceRequest, ReadResourceRequestParams,
+    ReadResourceResult, RequestId, ResourceContents, ResourceUpdatedNotificationParam,
+    ServerJsonRpcMessage, ServerNotification, ServerResult, SubscribeRequestParams,
     SubscriptionFilter, UnsubscribeRequestParams,
 };
 use rmcp::service::{
-    ClientLifecycleMode, ClientServiceExt, NotificationContext, Peer, PeerRequestOptions,
-    RoleClient, RunningService, ServiceError, Subscription,
+    ClientInitializeError, ClientLifecycleMode, ClientServiceExt, NotificationContext, Peer,
+    PeerRequestOptions, RoleClient, RunningService, ServiceError, Subscription,
 };
 use rmcp::transport::{
-    StreamableHttpClientTransport, streamable_http_client::StreamableHttpClientTransportConfig,
+    StreamableHttpClientTransport, Transport,
+    streamable_http_client::StreamableHttpClientTransportConfig,
 };
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
-use tokio::time::{Instant, sleep, timeout};
+use tokio::time::{Instant, sleep, timeout, timeout_at};
 
 use crate::cache::{self, Cache, Data, FetchTime, ReadInterests};
 use crate::catalog_budget::CatalogBudget;
@@ -42,6 +45,7 @@ const WATCH_DEBOUNCE: Duration = Duration::from_millis(250);
 const WATCH_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_MIME_XATTR_BYTES: usize = 64 * 1024;
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(2);
+const DISCOVERY_GRACE: Duration = Duration::from_secs(30);
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(120);
 pub(crate) type Client = Peer<RoleClient>;
 pub(crate) type Session = RunningService<RoleClient, Cache>;
@@ -287,11 +291,6 @@ pub(crate) async fn connect(
     bearer_token: Option<&str>,
     token_envs: &[String],
 ) -> Result<Session> {
-    let cache = Cache::default();
-    let mode = ClientLifecycleMode::Auto {
-        preferred_versions: vec![ProtocolVersion::V_2026_07_28],
-        legacy_version: Some(ProtocolVersion::V_2025_11_25),
-    };
     if uri == "stdio://" {
         let (exe, args) = command
             .split_first()
@@ -309,8 +308,7 @@ pub(crate) async fn connect(
         for name in token_envs {
             cmd.env_remove(name);
         }
-        let transport = StdioTransport::spawn(cmd)?;
-        return Ok(timeout(TIMEOUT, cache.serve_with_lifecycle(transport, mode)).await??);
+        return connect_with_lifecycle(StdioTransport::spawn(cmd)?, true).await;
     }
     ensure!(command.is_empty(), "-- PROGRAM is only valid for stdio://");
     let endpoint = url::Url::parse(uri).context("invalid server URI")?;
@@ -326,7 +324,251 @@ pub(crate) async fn connect(
     config.reinit_on_expired_session = false;
     let transport =
         StreamableHttpClientTransport::with_client(crate::http::BoundedHttpClient::new()?, config);
-    Ok(timeout(TIMEOUT, cache.serve_with_lifecycle(transport, mode)).await??)
+    // The HTTP worker switches to legacy stream and session handling even when
+    // initialize is rejected. Another discover cannot reset that worker state.
+    connect_with_lifecycle(transport, false).await
+}
+
+async fn connect_with_lifecycle<T: Transport<RoleClient> + 'static>(
+    transport: T,
+    allow_discover_retry: bool,
+) -> Result<Session> {
+    let deadline = Instant::now() + TIMEOUT;
+    let preferred_versions = vec![ProtocolVersion::V_2026_07_28];
+    let mode = ClientLifecycleMode::Auto {
+        preferred_versions: preferred_versions.clone(),
+        legacy_version: Some(ProtocolVersion::V_2025_11_25),
+    };
+    let (session, returned) = startup_attempt(
+        transport,
+        mode,
+        deadline,
+        allow_discover_retry.then_some(deadline),
+        None,
+    )
+    .await;
+    let Err(error) = session else {
+        return session;
+    };
+    let Some((transport, replies)) = returned else {
+        return Err(error);
+    };
+    let rejection = error
+        .downcast_ref::<ClientInitializeError>()
+        .map(|error| match error {
+            ClientInitializeError::LegacyFallbackFailed { fallback, .. } => fallback,
+            error => error,
+        });
+    if allow_discover_retry
+        && let Some(ClientInitializeError::JsonRpcError(rejection)) = rejection
+        && let Some(Ok(discover)) = replies.late_discover
+    {
+        let mode = ClientLifecycleMode::Discover { preferred_versions };
+        let (session, returned) =
+            startup_attempt(transport, mode, deadline, None, Some(discover)).await;
+        if let Some((transport, _)) = returned {
+            close_failed_startup(transport, deadline).await;
+        }
+        return session.with_context(|| {
+            format!("validating late server/discover reply after initialize failed: {rejection}")
+        });
+    }
+    close_failed_startup(transport, deadline).await;
+    Err(match replies.late_discover {
+        Some(Err(discover)) => error.context(format!("late server/discover failed: {discover}")),
+        _ => match replies.initialize_error {
+            Some((_, rejection)) => error.context(format!(
+                "initialize failed while waiting for server/discover: {}",
+                rejection.error
+            )),
+            None => error,
+        },
+    })
+}
+
+async fn close_failed_startup(mut transport: impl Transport<RoleClient>, deadline: Instant) {
+    let close_deadline = deadline.min(Instant::now() + Duration::from_secs(3));
+    let _ = timeout_at(close_deadline, transport.close()).await;
+}
+
+async fn startup_attempt<T: Transport<RoleClient> + 'static>(
+    transport: T,
+    mode: ClientLifecycleMode,
+    deadline: Instant,
+    hold_deadline: Option<Instant>,
+    replay: Option<DiscoverResult>,
+) -> (Result<Session>, Option<(T, StartupReplies)>) {
+    let (return_transport, mut returned) = oneshot::channel();
+    let transport = StartupTransport {
+        inner: Some(transport),
+        return_transport: Some(return_transport),
+        discover_id: None,
+        initialize_id: None,
+        hold_deadline,
+        replay,
+        local_reply: None,
+        replies: StartupReplies::default(),
+    };
+    let session = match timeout_at(
+        deadline,
+        Cache::default().serve_with_lifecycle(transport, mode),
+    )
+    .await
+    {
+        Ok(result) => result.map_err(Into::into),
+        Err(error) => Err(error.into()),
+    };
+    (session, returned.try_recv().ok())
+}
+
+#[derive(Default)]
+struct StartupReplies {
+    late_discover: Option<Result<DiscoverResult, ErrorData>>,
+    initialize_error: Option<(Instant, JsonRpcError)>,
+}
+
+struct StartupTransport<T> {
+    inner: Option<T>,
+    return_transport: Option<oneshot::Sender<(T, StartupReplies)>>,
+    discover_id: Option<RequestId>,
+    initialize_id: Option<RequestId>,
+    hold_deadline: Option<Instant>,
+    replay: Option<DiscoverResult>,
+    local_reply: Option<ServerJsonRpcMessage>,
+    replies: StartupReplies,
+}
+
+impl<T> Drop for StartupTransport<T> {
+    fn drop(&mut self) {
+        // rmcp 3.6 drops the transport on handshake failure without closing it.
+        if let Some(sender) = self.return_transport.take() {
+            let _ = sender.send((
+                self.inner.take().unwrap(),
+                std::mem::take(&mut self.replies),
+            ));
+        }
+    }
+}
+
+fn matches_request_id(expected: &RequestId, received: &RequestId) -> bool {
+    expected == received
+        || matches!((expected, received),
+        (RequestId::Number(n), RequestId::String(s))
+        | (RequestId::String(s), RequestId::Number(n)) if s.parse::<i64>() == Ok(*n))
+}
+
+impl<T: Transport<RoleClient>> Transport<RoleClient> for StartupTransport<T> {
+    type Error = T::Error;
+
+    fn name() -> Cow<'static, str> {
+        T::name()
+    }
+
+    fn send(
+        &mut self,
+        message: ClientJsonRpcMessage,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
+        let mut replayed = false;
+        if let ClientJsonRpcMessage::Request(request) = &message {
+            match &request.request {
+                ClientRequest::DiscoverRequest(_) => {
+                    if let Some(result) = self.replay.take() {
+                        // Validate the late reply through rmcp without asking the server again.
+                        self.local_reply = Some(ServerJsonRpcMessage::response(
+                            ServerResult::DiscoverResult(result),
+                            request.id.clone(),
+                        ));
+                        replayed = true;
+                    } else {
+                        self.discover_id = Some(request.id.clone());
+                    }
+                }
+                ClientRequest::InitializeRequest(_) => {
+                    self.initialize_id = Some(request.id.clone())
+                }
+                _ => {}
+            }
+        }
+        let send = (!replayed).then(|| self.inner.as_mut().unwrap().send(message));
+        async move {
+            match send {
+                Some(send) => send.await,
+                None => Ok(()),
+            }
+        }
+    }
+
+    async fn receive(&mut self) -> Option<ServerJsonRpcMessage> {
+        if let Some(reply) = self.local_reply.take() {
+            return Some(reply);
+        }
+        loop {
+            let receive = self.inner.as_mut().unwrap().receive();
+            let message = match &self.replies.initialize_error {
+                Some((deadline, _)) => timeout_at(*deadline, receive).await.ok().flatten(),
+                None => receive.await,
+            };
+            let Some(message) = message else { break };
+            // Before initialize, rmcp takes an error without an id as the discover reply.
+            if self.initialize_id.is_none()
+                && matches!(&message, ServerJsonRpcMessage::Error(error) if error.id.is_none())
+            {
+                self.discover_id = None;
+            }
+            let response_id = match &message {
+                ServerJsonRpcMessage::Response(response) => Some(&response.id),
+                ServerJsonRpcMessage::Error(error) => error.id.as_ref(),
+                _ => None,
+            };
+            if let Some(id) = &self.discover_id
+                && let Some(received) = response_id
+                && matches_request_id(id, received)
+            {
+                self.discover_id = None;
+                if self.initialize_id.is_some() {
+                    self.replies.late_discover = match message {
+                        ServerJsonRpcMessage::Response(response) => match response.result {
+                            ServerResult::DiscoverResult(result) => Some(Ok(result)),
+                            _ => None,
+                        },
+                        ServerJsonRpcMessage::Error(error) => Some(Err(error.error)),
+                        _ => None,
+                    };
+                    if let Some((_, rejection)) = self.replies.initialize_error.take() {
+                        return Some(ServerJsonRpcMessage::Error(rejection));
+                    }
+                    continue;
+                }
+            }
+            // Concurrent servers can reject initialize before finishing discovery.
+            // Delay that error so rmcp leaves the connection open for both replies.
+            match (self.hold_deadline, message) {
+                (Some(deadline), ServerJsonRpcMessage::Error(error))
+                    if self.discover_id.is_some()
+                        && self.initialize_id.as_ref().is_some_and(|id| {
+                            error
+                                .id
+                                .as_ref()
+                                .is_some_and(|received| matches_request_id(id, received))
+                        }) =>
+                {
+                    // Store the deadline with the error so a cancelled receive cannot reset it.
+                    self.replies.initialize_error.get_or_insert_with(|| {
+                        (deadline.min(Instant::now() + DISCOVERY_GRACE), error)
+                    });
+                }
+                (_, message) => return Some(message),
+            }
+        }
+        self.replies
+            .initialize_error
+            .take()
+            .map(|(_, error)| ServerJsonRpcMessage::Error(error))
+    }
+
+    fn close(&mut self) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        self.inner.as_mut().unwrap().close()
+    }
 }
 
 async fn list(
@@ -870,8 +1112,10 @@ pub(crate) async fn call(
 mod tests {
     use super::*;
     use crate::tree::ROOT;
+    use rmcp::model::ErrorCode;
+    use rmcp::transport::async_rw::AsyncRwTransport;
     use std::process::Stdio;
-    use tokio::io::{AsyncBufReadExt, BufReader, Lines};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufStream, DuplexStream, Lines};
     use tokio::process::{Child, ChildStdout, Command};
 
     fn server_command(mode: &str) -> Vec<OsString> {
@@ -881,6 +1125,273 @@ mod tests {
             root.join("../tests/mcp_server.py").into(),
             mode.into(),
         ]
+    }
+
+    fn startup_pair() -> (impl Transport<RoleClient>, BufStream<DuplexStream>) {
+        let (client, server) = tokio::io::duplex(4096);
+        let (read, write) = tokio::io::split(client);
+        (AsyncRwTransport::new(read, write), BufStream::new(server))
+    }
+
+    async fn expect_request(server: &mut BufStream<DuplexStream>, method: &str) -> Value {
+        let mut line = String::new();
+        assert_ne!(
+            server.read_line(&mut line).await.unwrap(),
+            0,
+            "missing {method}"
+        );
+        let message: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(message["method"], method);
+        message["id"].clone()
+    }
+
+    async fn reply(server: &mut BufStream<DuplexStream>, id: Value, mut reply: Value) {
+        reply["jsonrpc"] = json!("2.0");
+        if !id.is_null() {
+            reply["id"] = id;
+        }
+        server
+            .write_all(format!("{reply}\n").as_bytes())
+            .await
+            .unwrap();
+        server.flush().await.unwrap();
+    }
+
+    async fn expect_disconnect(server: &mut BufStream<DuplexStream>) {
+        let mut line = String::new();
+        assert_eq!(
+            server.read_line(&mut line).await.unwrap(),
+            0,
+            "unexpected {line}"
+        );
+    }
+
+    fn discover_reply() -> Value {
+        json!({"result": {
+            "supportedVersions": ["2026-07-28"], "capabilities": {},
+            "resultType": "complete", "ttlMs": 0, "cacheScope": "private",
+            "instructions": "Original discovery instructions",
+        }})
+    }
+
+    fn rpc_error(code: i32, message: &str) -> Value {
+        json!({"error": {"code": code, "message": message}})
+    }
+
+    async fn reply_after_initialize(
+        server: &mut BufStream<DuplexStream>,
+        discovery: Value,
+        initialize: Value,
+        initialize_first: bool,
+    ) {
+        let discover = expect_request(server, "server/discover").await;
+        // Withhold the reply until Auto actually times out and sends initialize.
+        let init = expect_request(server, "initialize").await;
+        let mut replies = [(discover, discovery), (init, initialize)];
+        if initialize_first {
+            replies.reverse();
+        }
+        for (id, message) in replies {
+            reply(server, id, message).await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn startup_reuses_late_modern_discovery_in_either_reply_order() {
+        for (initialize_first, code) in [(false, -32022), (true, -32022), (false, -32601)] {
+            let (client, mut server) = startup_pair();
+            let server = tokio::spawn(async move {
+                reply_after_initialize(
+                    &mut server,
+                    discover_reply(),
+                    rpc_error(code, "initialize is not supported"),
+                    initialize_first,
+                )
+                .await;
+                // Any additional request, before or after startup, fails this assertion.
+                expect_disconnect(&mut server).await;
+            });
+            let service = connect_with_lifecycle(client, true).await.unwrap();
+            let info = service.peer().peer_info().unwrap();
+            assert_eq!(info.protocol_version, ProtocolVersion::V_2026_07_28);
+            assert_eq!(
+                info.instructions.as_deref(),
+                Some("Original discovery instructions")
+            );
+            service.cancel().await.unwrap();
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn startup_initializes_legacy_after_late_discovery_error() {
+        let (client, mut server) = startup_pair();
+        let server = tokio::spawn(async move {
+            let discover = expect_request(&mut server, "server/discover").await;
+            let init = expect_request(&mut server, "initialize").await;
+            reply(
+                &mut server,
+                json!(discover.as_i64().unwrap().to_string()),
+                rpc_error(-32601, "use initialize"),
+            )
+            .await;
+            reply(
+                &mut server,
+                init,
+                json!({"result": {
+                    "protocolVersion": "2025-11-25", "capabilities": {},
+                    "serverInfo": {"name": "fixture", "version": "1"},
+                }}),
+            )
+            .await;
+            expect_request(&mut server, "notifications/initialized").await;
+            expect_disconnect(&mut server).await;
+        });
+        let service = connect_with_lifecycle(client, true).await.unwrap();
+        assert_eq!(
+            service.peer().peer_info().unwrap().protocol_version,
+            ProtocolVersion::V_2025_11_25
+        );
+        service.cancel().await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn startup_returns_fast_legacy_rejection_unchanged() {
+        let (client, mut server) = startup_pair();
+        let server = tokio::spawn(async move {
+            let discover = expect_request(&mut server, "server/discover").await;
+            reply(&mut server, discover, rpc_error(-32601, "use initialize")).await;
+            let init = expect_request(&mut server, "initialize").await;
+            reply(
+                &mut server,
+                init,
+                rpc_error(-32022, "initialize is not supported"),
+            )
+            .await;
+            expect_disconnect(&mut server).await;
+        });
+        let error = connect_with_lifecycle(client, true).await.unwrap_err();
+        let Some(ClientInitializeError::LegacyFallbackFailed { fallback, .. }) =
+            error.downcast_ref::<ClientInitializeError>()
+        else {
+            panic!("expected the original startup error, got {error:#}");
+        };
+        assert!(
+            matches!(fallback.as_ref(), ClientInitializeError::JsonRpcError(error)
+            if error.code == ErrorCode::UNSUPPORTED_PROTOCOL_VERSION && error.message == "initialize is not supported")
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn startup_reports_late_discovery_error_without_retrying() {
+        for initialize_first in [false, true] {
+            let (client, mut server) = startup_pair();
+            let server = tokio::spawn(async move {
+                reply_after_initialize(
+                    &mut server,
+                    rpc_error(-32603, "No AWS credentials available"),
+                    rpc_error(-32022, "initialize is not supported"),
+                    initialize_first,
+                )
+                .await;
+                expect_disconnect(&mut server).await;
+            });
+            assert_startup_error(client, "-32603: No AWS credentials available").await;
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn startup_reports_both_errors_when_discovery_validation_fails() {
+        let (client, mut server) = startup_pair();
+        let server = tokio::spawn(async move {
+            let mut incompatible = discover_reply();
+            incompatible["result"]["supportedVersions"] = json!(["2025-11-25"]);
+            reply_after_initialize(
+                &mut server,
+                incompatible,
+                rpc_error(-32022, "initialize is not supported"),
+                false,
+            )
+            .await;
+            expect_disconnect(&mut server).await;
+        });
+        assert_startup_error(client, "no compatible protocol version").await;
+        server.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn startup_returns_initialize_rejection_after_discovery_grace() {
+        let (client, mut server) = startup_pair();
+        let server = tokio::spawn(async move {
+            expect_request(&mut server, "server/discover").await;
+            let init = expect_request(&mut server, "initialize").await;
+            reply(
+                &mut server,
+                init,
+                rpc_error(-32603, "invalid configuration"),
+            )
+            .await;
+            expect_disconnect(&mut server).await;
+        });
+        let start = Instant::now();
+        let error = connect_with_lifecycle(client, true).await.unwrap_err();
+        assert!(matches!(error.downcast_ref::<ClientInitializeError>(),
+            Some(ClientInitializeError::JsonRpcError(error)) if error.message == "invalid configuration"));
+        assert_eq!(start.elapsed(), Duration::from_secs(40));
+        server.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn startup_does_not_hold_rejection_after_discovery_error_without_id() {
+        // Streamable HTTP never holds; stdio must not wait for an answered discover.
+        for allow_discover_retry in [false, true] {
+            let (client, mut server) = startup_pair();
+            let server = tokio::spawn(async move {
+                expect_request(&mut server, "server/discover").await;
+                reply(
+                    &mut server,
+                    Value::Null,
+                    rpc_error(-32601, "use initialize"),
+                )
+                .await;
+                let init = expect_request(&mut server, "initialize").await;
+                reply(
+                    &mut server,
+                    init,
+                    rpc_error(-32603, "invalid configuration"),
+                )
+                .await;
+                expect_disconnect(&mut server).await;
+            });
+            let start = Instant::now();
+            let error = connect_with_lifecycle(client, allow_discover_retry)
+                .await
+                .unwrap_err();
+            let Some(ClientInitializeError::LegacyFallbackFailed { fallback, .. }) =
+                error.downcast_ref::<ClientInitializeError>()
+            else {
+                panic!("expected initialize rejection, got {error:#}");
+            };
+            assert!(
+                matches!(fallback.as_ref(), ClientInitializeError::JsonRpcError(error)
+                if error.message == "invalid configuration")
+            );
+            assert_eq!(start.elapsed(), Duration::ZERO);
+            server.await.unwrap();
+        }
+    }
+
+    async fn assert_startup_error(client: impl Transport<RoleClient> + 'static, expected: &str) {
+        let error = connect_with_lifecycle(client, true).await.unwrap_err();
+        let diagnostic = format!("{error:#}");
+        assert!(
+            diagnostic.contains("-32022: initialize is not supported"),
+            "{diagnostic}"
+        );
+        assert!(diagnostic.contains(expected), "{diagnostic}");
     }
 
     #[tokio::test]

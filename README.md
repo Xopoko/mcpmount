@@ -131,6 +131,8 @@ target/release/mcpfs-fusefs mount /tmp/mcp \
   --server local stdio:// --command /path/to/mcp-server
 ```
 
+If a slow stdio server rejects `initialize`, the client waits up to 30 seconds for the outstanding `server/discover` reply and uses a successful reply to establish the session within the 120-second startup deadline.
+
 Use `--request-timeout SECONDS` before the positional mount arguments or before the stdio command to set the deadline for each resource read and tool call. The default is 5 seconds and fractional values are accepted.
 
 Repeat `--server NAME URI` to add a server. Put its `--resource URI` and `--bearer-token-env VAR` options before `--command`. For stdio, `--command` takes the program and its arguments up to the next `--server`. In a named mount, HTTP bearer tokens come from each server's explicit `--bearer-token-env` option.
