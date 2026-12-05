@@ -4,7 +4,7 @@ use std::process::ExitCode;
 #[cfg(any(windows, test))]
 mod shim;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     match mcpfs::run_helper(&args) {
@@ -36,8 +36,8 @@ fn main() -> ExitCode {
     }
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 fn main() -> ExitCode {
-    eprintln!("mcpfs: supported on Linux and Windows");
+    eprintln!("mcpfs: supported on Linux, macOS and Windows");
     ExitCode::FAILURE
 }

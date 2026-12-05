@@ -35,20 +35,20 @@ pub const MAX_TOOL_INPUT: usize = 8 * 1024 * 1024;
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_OBSERVED_MIME_BYTES: usize = 1024 * 1024;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 type DiagnosticSink = fn(std::fmt::Arguments<'_>);
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 static DIAGNOSTIC_SINK: std::sync::OnceLock<DiagnosticSink> = std::sync::OnceLock::new();
 
-/// Route diagnostics to the Windows adapter's nonblocking output worker.
-#[cfg(windows)]
+/// Route diagnostics through the mounting adapter.
+#[cfg(any(windows, target_os = "macos"))]
 pub fn set_diagnostic_sink(sink: DiagnosticSink) {
     let _ = DIAGNOSTIC_SINK.set(sink);
 }
 
 fn report(args: std::fmt::Arguments<'_>) {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if let Some(sink) = DIAGNOSTIC_SINK.get() {
         sink(format_args!("mcpfs: {args}"));
         return;
@@ -290,7 +290,7 @@ impl Vfs {
     }
 
     /// Cancel Windows discovery and shut down any sessions that have connected.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub async fn connect_cancellable(
         servers: Vec<Server>,
         options: MountOptions,
@@ -538,7 +538,7 @@ impl Vfs {
     pub fn release(&self, ino: u64, fh: u64) -> bool {
         let file = {
             let mut handles = self.handles.lock().unwrap();
-            if !handles.open.get(&fh).is_some_and(|file| file.ino == ino) {
+            if handles.open.get(&fh).map(|file| file.ino) != Some(ino) {
                 return false;
             }
             handles.open.remove(&fh)
@@ -607,7 +607,7 @@ impl Vfs {
             _ => return Err(FsError::NotTool),
         };
         let open = self.handles.lock().unwrap();
-        if !open.open.get(&fh).is_some_and(|file| file.ino == ino) {
+        if open.open.get(&fh).map(|file| file.ino) != Some(ino) {
             return Err(FsError::BadHandle);
         }
         executable.descriptor.clone().ok_or(FsError::NotTool)
@@ -621,7 +621,7 @@ impl Vfs {
             return Err(FsError::NotTool);
         }
         let handles = self.handles.lock().unwrap();
-        if !handles.open.get(&fh).is_some_and(|file| file.ino == ino) {
+        if handles.open.get(&fh).map(|file| file.ino) != Some(ino) {
             return Err(FsError::BadHandle);
         }
         Ok(())

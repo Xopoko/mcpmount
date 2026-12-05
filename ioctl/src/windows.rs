@@ -1,3 +1,4 @@
+// Modified in mcpmount, a project based on openai/mcpfs.
 use std::future::Future;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -7,7 +8,7 @@ use serde_json::{Map, Value, json};
 use tokio::runtime::Handle;
 use tokio::sync::{Semaphore, oneshot};
 
-use crate::protocol::{BufferedInput, Call, PAYLOAD, frame, status_code};
+use crate::protocol::{BufferedInput, Call, INVALID_ARGUMENTS, PAYLOAD, frame, status_code};
 use crate::{ByteBudget, FRAME, ProtocolError};
 
 const fn control_code(function: u32) -> u32 {
@@ -22,9 +23,6 @@ pub const NEXT: u32 = control_code(0x874);
 
 /// Maximum time a control callback may wait for a running MCP request.
 pub const MAX_WAIT_MS: u32 = 250;
-
-// Shared by every invalid call, including when all buffered bytes are reserved.
-const INVALID_ARGUMENTS: &[u8] = br#"{"error":{"message":"expected a JSON object"}}"#;
 
 /// Transport errors for the adapter to translate into filesystem status codes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

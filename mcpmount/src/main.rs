@@ -1,3 +1,4 @@
+// Modified in mcpmount, a project based on openai/mcpfs.
 #[cfg(windows)]
 mod diagnostics;
 #[cfg(windows)]
@@ -27,8 +28,19 @@ fn main() -> ExitCode {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 fn main() -> ExitCode {
-    eprintln!("mcpmount: this release mounts only on Windows; on Linux use mcpfs-fusefs");
+    match mcpmount::run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            mcpmount::report_at_exit(format_args!("mcpmount: {error:#}"));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn main() -> ExitCode {
+    eprintln!("mcpmount: this release mounts on Windows and macOS; on Linux use mcpfs-fusefs");
     ExitCode::FAILURE
 }

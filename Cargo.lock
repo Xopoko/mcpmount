@@ -828,6 +828,7 @@ name = "mcpfs-ioctl"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "libc",
  "mcpfs-vfs",
  "nix 0.29.0",
@@ -843,6 +844,7 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "futures",
+ "libc",
  "reqwest",
  "rmcp",
  "serde",
@@ -880,8 +882,10 @@ name = "mcpmount"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "libc",
  "mcpfs-ioctl",
  "mcpfs-vfs",
+ "nfs3_server",
  "serde_json",
  "tempfile",
  "tokio",
@@ -949,6 +953,36 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "tempfile",
+]
+
+[[package]]
+name = "nfs3_macros"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0c65db184648a6ca6b3512baea5c372e0496f0af93473231b745563200926ca6"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
+name = "nfs3_server"
+version = "0.11.1"
+dependencies = [
+ "anyhow",
+ "nfs3_types",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "nfs3_types"
+version = "0.5.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "252b9bcc45b1f8fa853c7358243e6cdc24473b3eb877b65da87e7daf75003bf9"
+dependencies = [
+ "nfs3_macros",
 ]
 
 [[package]]

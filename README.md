@@ -186,7 +186,7 @@ For a resource whose size is learned on open, guest programs that use `sendfile`
 - `mcpfs-virtiofs` adapts the VFS to guest filesystem requests on vhost-user queues.
 - `mcpfs-vfs` owns MCP sessions, the namespace, resource and skill caches, open file handles, and tool result selection.
 - `mcpfs-ioctl` maps the VFS to the Linux tool invocation ABI used by both adapters, and to the DeviceIoControl ABI on Windows.
-- `mcpmount` (directory `winfsp/`) adapts the VFS to a WinFsp mount on Windows.
+- `mcpmount` (directory `mcpmount/`) adapts the VFS to a WinFsp mount on Windows.
 
 ## Files and names
 

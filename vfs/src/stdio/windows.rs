@@ -1,3 +1,4 @@
+// Modified in mcpmount, a project based on openai/mcpfs.
 use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -6,30 +7,6 @@ use std::path::{Path, PathBuf};
 pub(super) mod job;
 
 const DEFAULT_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD";
-
-#[cfg(any(windows, test))]
-#[derive(Default)]
-pub(super) struct WriteOrder(Option<tokio::sync::oneshot::Receiver<()>>);
-
-#[cfg(any(windows, test))]
-impl WriteOrder {
-    pub(super) fn queue(
-        &mut self,
-        write: impl Future<Output = io::Result<()>> + Send + 'static,
-    ) -> impl Future<Output = io::Result<()>> + Send + 'static {
-        // rmcp calls send() in message order but polls its futures in separate tasks.
-        let (complete, next) = tokio::sync::oneshot::channel();
-        let previous = self.0.replace(next);
-        async move {
-            if let Some(previous) = previous {
-                let _ = previous.await;
-            }
-            let result = write.await;
-            drop(complete);
-            result
-        }
-    }
-}
 
 fn resolve_in(
     program: &Path,
@@ -225,7 +202,7 @@ mod tests {
 
     #[tokio::test]
     async fn cancellation_write_cannot_pass_a_queued_request() {
-        let mut order = WriteOrder::default();
+        let mut order = super::super::write_order::WriteOrder::default();
         let mut request = Box::pin(order.queue(async { Ok(()) }));
         let mut cancel = Box::pin(order.queue(async { Ok(()) }));
         assert!(futures::poll!(&mut cancel).is_pending());

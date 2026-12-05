@@ -6,7 +6,7 @@ mcpmount adds a native Windows adapter built on [WinFsp](https://github.com/winf
 
 | Piece | Linux | Windows |
 | --- | --- | --- |
-| Filesystem adapter | `mcpfs-fusefs`, `mcpfs-virtiofs` | `mcpmount` (crate `winfsp/`) |
+| Filesystem adapter | `mcpfs-fusefs`, `mcpfs-virtiofs` | `mcpmount` (crate `mcpmount/`) |
 | Tool file | Bash script that calls the helper | `tools\<name>.exe`: a link to the installed shim under each published name |
 | Tool invocation | `ioctl` APPEND / RUN / NEXT on the opened script | `DeviceIoControl` DESCRIBE / APPEND / RUN / WAIT / NEXT on the opened link |
 | Helper / shim | `mcpfs` helper, or the adapter binary itself | `mcpfs.exe` (root crate), located next to `mcpmount.exe` |

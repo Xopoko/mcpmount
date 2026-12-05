@@ -13,9 +13,16 @@ mcpfs-vfs = { path = "../vfs" }
 serde_json.workspace = true
 tokio.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+base64.workspace = true
+libc = { workspace = true, features = ["extra_traits"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true
 nix = { version = "0.29", features = ["ioctl"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO"] }
+
+[dev-dependencies]
+base64.workspace = true

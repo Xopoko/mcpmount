@@ -33,6 +33,8 @@ pub const RUN_SUCCEEDED: i32 = 1;
 pub const RUN_FAILED: i32 = 2;
 // NEXT still returns compact JSON. Decode the string before printing it.
 pub const RUN_TEXT: i32 = 3;
+// Available even when all buffered bytes are reserved.
+pub(crate) const INVALID_ARGUMENTS: &[u8] = br#"{"error":{"message":"expected a JSON object"}}"#;
 
 fn fill_frame(frame: &mut [u8], data: &[u8]) {
     frame[..HEADER].copy_from_slice(&(data.len() as u32).to_le_bytes());
@@ -65,7 +67,10 @@ impl ByteBudget {
         Self(Some(Arc::new(Semaphore::new(limit))))
     }
 
-    fn reserve(&self, bytes: usize) -> Result<Option<OwnedSemaphorePermit>, ProtocolError> {
+    pub(crate) fn reserve(
+        &self,
+        bytes: usize,
+    ) -> Result<Option<OwnedSemaphorePermit>, ProtocolError> {
         self.0
             .as_ref()
             .map(|budget| {

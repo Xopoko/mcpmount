@@ -1,6 +1,10 @@
 // Modified in mcpmount, a project based on openai/mcpfs.
+#[cfg(target_os = "macos")]
+mod macos;
 #[cfg(any(windows, test))]
 pub(crate) mod windows;
+#[cfg(any(windows, target_os = "macos", test))]
+mod write_order;
 
 use std::io;
 use std::process::Stdio;
@@ -38,8 +42,10 @@ pub(crate) struct StdioTransport {
     catalog: CatalogRequests,
     #[cfg(windows)]
     job: windows::job::Job,
-    #[cfg(windows)]
-    write_order: windows::WriteOrder,
+    #[cfg(target_os = "macos")]
+    group: macos::ProcessGroup,
+    #[cfg(any(windows, target_os = "macos"))]
+    write_order: write_order::WriteOrder,
 }
 
 impl StdioTransport {
@@ -47,8 +53,12 @@ impl StdioTransport {
         command.stdin(Stdio::piped()).stdout(Stdio::piped());
         #[cfg(windows)]
         let (mut child, job) = windows::job::Job::spawn(&mut command)?;
+        #[cfg(target_os = "macos")]
+        command.process_group(0);
         #[cfg(not(windows))]
         let mut child = command.spawn()?;
+        #[cfg(target_os = "macos")]
+        let group = macos::ProcessGroup::new(child.id().expect("new child has a PID"));
         let stdout = child.stdout.take().expect("piped child stdout");
         let stdin = child.stdin.take().expect("piped child stdin");
         Ok(Self {
@@ -57,8 +67,10 @@ impl StdioTransport {
             catalog: CatalogRequests::default(),
             #[cfg(windows)]
             job,
-            #[cfg(windows)]
-            write_order: windows::WriteOrder::default(),
+            #[cfg(target_os = "macos")]
+            group,
+            #[cfg(any(windows, target_os = "macos"))]
+            write_order: write_order::WriteOrder::default(),
         })
     }
 }
@@ -72,7 +84,7 @@ impl Transport<RoleClient> for StdioTransport {
     ) -> impl Future<Output = io::Result<()>> + Send + 'static {
         self.catalog.sent(&message);
         let write = self.transport.send(message);
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         let write = self.write_order.queue(write);
         write
     }
@@ -89,6 +101,7 @@ impl Transport<RoleClient> for StdioTransport {
         None
     }
 
+    #[cfg(not(target_os = "macos"))]
     async fn close(&mut self) -> io::Result<()> {
         let graceful = async {
             self.transport.close().await?;
@@ -106,5 +119,27 @@ impl Transport<RoleClient> for StdioTransport {
                 self.child.kill().await
             }
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn close(&mut self) -> io::Result<()> {
+        let graceful = async {
+            self.transport.close().await?;
+            self.group.wait_for_exit().await
+        };
+        let outcome = tokio::time::timeout(Duration::from_secs(3), graceful).await;
+        self.group.terminate();
+        let status = self.child.wait().await;
+        match outcome {
+            Ok(result) => result.and(status.map(|_| ())),
+            Err(_) => status.map(|_| ()),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for StdioTransport {
+    fn drop(&mut self) {
+        self.group.terminate();
     }
 }
