@@ -63,7 +63,9 @@ CAPS = {
     "tools": {},
     "extensions": {"io.modelcontextprotocol/skills": {"directoryRead": True}},
 }
-if "--tools-only" in sys.argv:
+if "--empty-skills-extension" in sys.argv:
+    CAPS["extensions"] = {"io.modelcontextprotocol/skills": {}}
+elif "--tools-only" in sys.argv:
     CAPS = {"tools": {}}
 elif "--resources-only" in sys.argv:
     CAPS = {"resources": {}}

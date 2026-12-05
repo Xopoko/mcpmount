@@ -309,6 +309,7 @@ Shared code, which also changes Linux:
 - Startup handles a `server/discover` reply that arrives after the fallback to `initialize`. Only stdio reuses it to finish the handshake, as described in [Mount multiple servers](#mount-multiple-servers). A late `server/discover` error is added to the startup diagnostic, and a server that fails to start is closed within 3 seconds.
 - Stopping a stdio server uses one 3-second deadline for closing its transport and waiting for the process.
 - `search` reports a failed write to stdout as an error instead of panicking. Daemon messages ignore a closed stderr.
+- A server that declares the skills extension with empty settings mounts with `directoryRead` treated as false. Upstream panics during discovery.
 - `.gitattributes` checks out text files with LF line endings, so the bash scripts also work from a Windows checkout.
 - The test MCP server has extra modes behind explicit flags.
 

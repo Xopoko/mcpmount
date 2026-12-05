@@ -959,7 +959,7 @@ pub(crate) async fn catalog(
         add_resource(&mut paths, uri, Entry::resource(uri, &desc))?;
     }
     let directory_read =
-        skill_settings.and_then(|settings| settings["directoryRead"].as_bool()) == Some(true);
+        skill_settings.and_then(|settings| settings.get("directoryRead")?.as_bool()) == Some(true);
     add_skills(client, &mut paths, &skills, directory_read).await?;
     for desc in tools {
         let name = desc["name"].as_str().context("missing tool name")?;
@@ -1487,6 +1487,22 @@ mod tests {
             assert_eq!(result.bytes, b"{}");
             service.cancel().await.unwrap();
         });
+    }
+
+    #[tokio::test]
+    async fn catalog_accepts_skills_extension_without_settings() {
+        let command = server_command("--empty-skills-extension");
+        let service = connect("stdio://", &command, None, &[]).await.unwrap();
+        let tree = catalog(
+            service.peer(),
+            &[],
+            &crate::ToolForm::Bash("mcpfs".into()),
+            Paths::default(),
+        )
+        .await
+        .unwrap();
+        assert!(tree.node(ROOT).unwrap().child("skills").is_some());
+        service.cancel().await.unwrap();
     }
 
     #[tokio::test]
