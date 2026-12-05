@@ -9,7 +9,7 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -21,6 +21,36 @@ use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 const ADAPTER: &str = env!("CARGO_BIN_EXE_mcpmount");
 const BASH: &str = r"C:\Program Files\Git\bin\bash.exe";
 static VOLUME_TEST: Mutex<()> = Mutex::new(());
+
+/// Builds `mcpfs.exe` next to the adapter once per run. Every mount needs it,
+/// and a clean target directory does not have it yet.
+fn shim() -> Result<()> {
+    static BUILT: OnceLock<Result<(), String>> = OnceLock::new();
+    BUILT
+        .get_or_init(|| build_shim().map_err(|error| format!("{error:#}")))
+        .clone()
+        .map_err(anyhow::Error::msg)
+}
+
+fn build_shim() -> Result<()> {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let adapter = Path::new(ADAPTER);
+    let mut cargo = command(env!("CARGO"));
+    cargo
+        .current_dir(repo)
+        .args(["build", "--locked", "-p", "mcpfs"]);
+    if adapter
+        .parent()
+        .and_then(Path::file_name)
+        .is_some_and(|name| name == "release")
+    {
+        cargo.arg("--release");
+    }
+    stdout(&cargo.output()?)?;
+    let shim = adapter.with_file_name("mcpfs.exe");
+    ensure!(shim.is_file(), "mcpfs.exe is missing next to {ADAPTER}");
+    Ok(())
+}
 
 fn command(program: impl AsRef<Path>) -> Command {
     let mut command = Command::new(program.as_ref());
@@ -403,6 +433,7 @@ fn check_timeout(root: &Path, work: &Path, extended: bool) -> Result<()> {
 #[test]
 #[ignore = "requires a WinFsp installation"]
 fn mounted_tool_exits_on_volume_loss() -> Result<()> {
+    shim()?;
     let _guard = VOLUME_TEST
         .lock()
         .unwrap_or_else(|error| error.into_inner());
@@ -471,6 +502,7 @@ fn free_drive() -> Result<PathBuf> {
 #[test]
 #[ignore = "requires a WinFsp installation"]
 fn shutdown_during_discovery_and_on_broken_stderr() -> Result<()> {
+    shim()?;
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let fixture = repo.join("tests/mcp_server.py");
     for stop_during_discovery in [true, false] {
@@ -519,6 +551,7 @@ fn shutdown_during_discovery_and_on_broken_stderr() -> Result<()> {
 #[test]
 #[ignore = "checks Windows process identity on the live stop channel"]
 fn unmount_rejects_an_endpoint_owned_by_a_different_pid() -> Result<()> {
+    shim()?;
     use tokio::net::windows::named_pipe::ServerOptions;
     use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 
@@ -543,27 +576,11 @@ fn unmount_rejects_an_endpoint_owned_by_a_different_pid() -> Result<()> {
 #[test]
 #[ignore = "requires a WinFsp installation and a free drive letter"]
 fn mounted_filesystem() -> Result<()> {
+    shim()?;
     let _guard = VOLUME_TEST
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-    let adapter = Path::new(ADAPTER);
-    let shim = adapter.with_file_name("mcpfs.exe");
-    if !shim.is_file() {
-        let mut cargo = command(env!("CARGO"));
-        cargo
-            .current_dir(repo)
-            .args(["build", "--locked", "-p", "mcpfs"]);
-        if adapter
-            .parent()
-            .and_then(Path::file_name)
-            .is_some_and(|name| name == "release")
-        {
-            cargo.arg("--release");
-        }
-        stdout(&cargo.output()?)?;
-        ensure!(shim.is_file(), "mcpfs.exe is missing next to {ADAPTER}");
-    }
     let fixture = repo.join("tests/mcp_server.py");
     let work = tempfile::tempdir()?;
     let directory = work.path().join("directory mount");

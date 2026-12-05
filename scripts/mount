@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Modified in mcpmount, a project based on openai/mcpfs.
 set -euo pipefail
-# Print the mountpoint the way parse_mount in vfs/src/session.rs reads the arguments.
+# Print the mountpoint the way parse_mount in vfs/src/session.rs reads the arguments,
+# followed by x so that command substitution keeps trailing newlines in the path.
 mountpoint() {
   if [[ ${2-} != --server && ${1-} == --request-timeout ]]; then
     (( $# >= 2 )) || return 1
@@ -14,9 +15,9 @@ mountpoint() {
     shift 2
   fi
   if [[ $1 == --server ]]; then
-    printf '%s\n' "$first"
+    printf '%sx' "$first"
   else
-    printf '%s\n' "$1"
+    printf '%sx' "$1"
   fi
 }
 if ! dir=$(mountpoint "$@"); then
@@ -24,6 +25,7 @@ if ! dir=$(mountpoint "$@"); then
   echo '       mount MOUNTPOINT [--request-timeout SECONDS] --server NAME URI [OPTIONS...] [--server NAME URI ...]' >&2
   exit 2
 fi
+dir=${dir%x}
 mkdir -p -- "$dir"
 root=$(cd -- "$(dirname -- "$0")/.." && pwd)
 exec cargo run --manifest-path "$root/Cargo.toml" --locked -p mcpfs-fusefs -- mount "$@"

@@ -27,6 +27,7 @@ fn fixture() -> PathBuf {
 #[test]
 #[ignore = "requires a WinFsp installation"]
 fn failed_resource_open_and_shutdown_ignore_stderr_backpressure() -> Result<()> {
+    shim()?;
     for flood_pipe in [false, true] {
         let work = tempfile::tempdir()?;
         let root = work.path().join("mount");
@@ -97,6 +98,7 @@ impl Drop for FixtureProcess {
 #[test]
 #[ignore = "requires a WinFsp installation"]
 fn shutdown_terminates_stalled_stdio_process_trees() -> Result<()> {
+    shim()?;
     let work = tempfile::tempdir()?;
     let launcher = work.path().join("launcher.cmd");
     fs::write(&launcher, b"@echo off\r\npy -3.11 %*\r\n")?;
@@ -250,6 +252,7 @@ fn start_call(file: &File, input: &[u8]) -> io::Result<()> {
 #[test]
 #[ignore = "requires a WinFsp installation"]
 fn closing_last_tool_handle_notifies_the_server_before_unmount() -> Result<()> {
+    shim()?;
     for waiting in [false, true] {
         let work = tempfile::tempdir()?;
         let root = work.path().join("mount");
@@ -302,6 +305,7 @@ fn stop_pipe(pid: u32) -> String {
 #[test]
 #[ignore = "checks Windows named pipe reconnects"]
 fn unmount_retries_a_disconnected_pipe() -> Result<()> {
+    shim()?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;

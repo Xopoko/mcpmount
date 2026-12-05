@@ -68,7 +68,7 @@ Tools and search use `.exe` files. Names are case-insensitive, Windows-reserved 
 
 In cmd.exe use `tools\foo.exe`. In Git Bash use `./tools/foo.exe`. In a local test with default settings, Codex CLI 0.174 (default Windows sandbox, `pwsh`) and Claude Code 2.1 (Git Bash) found the mounted tools, read their `--help`, and ran them.
 
-For positional JSON, PowerShell 7 accepts `'{"foo":17}'`. Windows PowerShell 5.1 needs the inner quotes escaped when passing the argument to a native executable, as in `& 'M:\tools\do_stuff.exe' '{\"foo\":17}'` with the test server.
+For positional JSON, PowerShell 7.3 and later accept `'{"foo":17}'`. Windows PowerShell 5.1 and PowerShell 7.0 to 7.2 need the inner quotes escaped when passing the argument to a native executable, as in `& 'M:\tools\do_stuff.exe' '{\"foo\":17}'` with the test server.
 
 ## Roadmap
 
@@ -145,9 +145,9 @@ target/release/mcpfs-fusefs mount /tmp/mcp \
   --server local stdio:// --command /path/to/mcp-server
 ```
 
-The client first sends `server/discover` and falls back to `initialize` after 10 seconds without a reply. If a stdio server then rejects `initialize` with an error for that request, the client waits up to 30 seconds for the outstanding `server/discover` reply. A successful reply establishes the session on the same connection within the 120-second startup deadline.
+The client first sends `server/discover` and falls back to `initialize` after 10 seconds without a reply. If a stdio server then rejects `initialize` with an error for that request, the client waits up to 30 seconds for the outstanding `server/discover` reply. A successful reply establishes the session on the same connection within the 120-second connection deadline.
 
-Use `--request-timeout SECONDS` before the positional mount arguments, after the mountpoint in the named form, or before the stdio command to set the deadline for each resource read and tool call. The default is 5 seconds and fractional values are accepted.
+Put `--request-timeout SECONDS` before the positional mount arguments or among the options after the mountpoint, before `--` or `--command` for a stdio server. In the named form it can also go between the mountpoint and the first `--server`. It sets the deadline for each resource read and tool call. The default is 5 seconds and fractional values are accepted. Resource subscriptions keep a fixed 5-second deadline.
 
 Repeat `--server NAME URI` to add a server. Put its `--resource URI` and `--bearer-token-env VAR` options before `--command`. For stdio, `--command` takes the program and its arguments up to the next `--server`. In a named mount, HTTP bearer tokens come from each server's explicit `--bearer-token-env` option.
 
@@ -189,6 +189,8 @@ For a resource whose size is learned on open, guest programs that use `sendfile`
 - `mcpmount` (directory `winfsp/`) adapts the VFS to a WinFsp mount on Windows.
 
 ## Files and names
+
+This section describes the Linux adapters. Windows escaping, metadata and limits are described in [docs/windows.md](docs/windows.md).
 
 For a server advertising `foo://a/b/c`, a `demo` skill, and a `do_stuff` tool:
 
@@ -268,6 +270,8 @@ Every tool invocation sends a separate MCP request. A tool call clears its serve
 
 ## Invocation ABI
 
+This section describes the Linux ioctl ABI. Windows uses DeviceIoControl, described in [docs/windows.md](docs/windows.md).
+
 Help is embedded in each script as literal data. Bash builtins handle help and split command-line options. The same local mcpfs binary encodes the values as one JSON object and opens the mounted script read-only. The daemon selects the tool by inode. Keep the binary at its original path while mounted.
 
 | ioctl | Linux encoding | Operation |
@@ -298,7 +302,7 @@ The virtio-fs integration test sends filesystem operations and a tool invocation
 cargo test --locked -p mcpfs-fusefs --test linux_mount -- --ignored
 ```
 
-On Windows, the same workspace commands run the portable tests. The live WinFsp test needs the WinFsp runtime, Python 3.11 and Git Bash.
+On Windows, the same workspace commands run the portable tests. The live WinFsp tests need the WinFsp runtime, Python 3.11 and Git for Windows in `C:\Program Files\Git`. They build `mcpfs.exe` next to the adapter before the first mount.
 
 ```powershell
 cargo test --locked -p mcpmount --test windows_mount -- --ignored
@@ -315,10 +319,10 @@ Windows only:
 Shared code, which also changes Linux:
 
 - Every mount command and `scripts/mount` accept `--request-timeout SECONDS`. The default stays 5 seconds. A missing, invalid or repeated value is rejected.
-- The request deadline also covers sending the request. A tool call, resource read or subscription returns at the deadline even when a stdio server stops reading its input. The cancellation is sent in the background.
-- Startup handles a `server/discover` reply that arrives after the fallback to `initialize`. Only stdio reuses it to finish the handshake, as described in [Mount multiple servers](#mount-multiple-servers). A late `server/discover` error is added to the startup diagnostic, and a server that fails to start is closed within 3 seconds.
-- Stopping a stdio server uses one 3-second deadline for closing its transport and waiting for the process.
-- `search` reports a failed write to stdout as an error instead of panicking. Daemon messages ignore a closed stderr.
+- The request deadline also covers sending the request. A tool call, resource read or subscription returns at the deadline even when a stdio server stops reading its input. Once a request has been sent, its cancellation is sent in the background.
+- Startup handles a `server/discover` reply that arrives after the fallback to `initialize`. Only stdio reuses it to finish the handshake, as described in [Mount multiple servers](#mount-multiple-servers). When startup fails, a late `server/discover` error is added to the diagnostic, and closing the failed connection takes at most 3 seconds.
+- Stopping a stdio server allows 3 seconds in total for closing its transport and for the process to exit, then kills the process. Upstream waits for the transport to close without a time limit.
+- `search --help` reports a failed write to stdout as an error instead of panicking. Diagnostics from the shared VFS core ignore a closed stderr; the FUSE and virtio-fs adapters print as upstream.
 - A server that declares the skills extension with empty settings mounts with `directoryRead` treated as false. Upstream panics during discovery.
 - `.gitattributes` checks out text files with LF line endings, so the bash scripts also work from a Windows checkout.
 - The test MCP server has extra modes behind explicit flags.
@@ -330,3 +334,5 @@ Modified upstream source and manifest files carry a one-line notice. `Cargo.lock
 Copyright (c) 2026 OpenAI. mcpfs is licensed under the [Apache License, Version 2.0](LICENSE).
 
 The changes in mcpmount, including the Windows adapter, are copyright (c) 2026 Xopoko and are licensed under the same license.
+
+The Windows release executable `mcpmount.exe` statically links the [winfsp](https://crates.io/crates/winfsp) and [winfsp-sys](https://crates.io/crates/winfsp-sys) crates, which are licensed under GPL-3.0. That executable is therefore distributed under the GNU General Public License, version 3. Its complete source is this repository at the release tag, with dependencies pinned in `Cargo.lock`. The release zip includes the GPL text and the licenses of all Rust dependencies. `mcpfs.exe` does not link GPL code. WinFsp itself is installed separately under its own license.
