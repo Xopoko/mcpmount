@@ -3,12 +3,13 @@ use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
-use crate::{mcp, tree};
+use crate::{DEFAULT_REQUEST_TIMEOUT, NamingPolicy, ToolForm, mcp, tree};
 
 const LEGACY_TOKEN_ENV: &str = "MCPFS_BEARER_TOKEN";
 
@@ -21,7 +22,12 @@ pub struct Server {
 }
 
 impl Server {
-    fn parse(name: Option<String>, uri: &OsStr, mut options: &[OsString]) -> Result<Self> {
+    fn parse(
+        name: Option<String>,
+        uri: &OsStr,
+        mut options: &[OsString],
+        timeout: &mut Option<Duration>,
+    ) -> Result<Self> {
         let uri = uri.to_str().context("server URI must be UTF-8")?.into();
         let command_flag = if name.is_some() { "--command" } else { "--" };
         let mut server = Self {
@@ -33,6 +39,9 @@ impl Server {
         };
         while !options.is_empty() {
             match options {
+                [flag, ..] if flag == "--request-timeout" => {
+                    options = take_request_timeout(options, timeout)?;
+                }
                 [flag, value, tail @ ..] if flag == "--resource" => {
                     let resource = value.to_str().context("resource URI must be UTF-8")?;
                     server.resources.push(resource.into());
@@ -100,27 +109,71 @@ impl Server {
     }
 }
 
-pub fn parse_mount(args: &[OsString]) -> Result<(&Path, Vec<Server>)> {
-    match args {
-        [mount, flag, specs @ ..] if flag == "--server" => {
-            let mut names = HashSet::new();
-            let mut servers = Vec::new();
-            for spec in specs.split(|arg| arg == "--server") {
-                let [name, uri, options @ ..] = spec else {
-                    bail!("--server requires NAME and URI");
-                };
-                let name = name.to_str().context("server name must be UTF-8")?;
-                ensure!(!name.is_empty(), "server name must not be empty");
-                ensure!(names.insert(name), "duplicate server name {name}");
-                servers.push(Server::parse(Some(name.into()), uri, options)?);
-            }
-            Ok((Path::new(mount), servers))
-        }
-        [uri, mount, options @ ..] => {
-            Ok((Path::new(mount), vec![Server::parse(None, uri, options)?]))
-        }
-        _ => bail!("expected MCP server options"),
+fn take_request_timeout<'a>(
+    args: &'a [OsString],
+    timeout: &mut Option<Duration>,
+) -> Result<&'a [OsString]> {
+    if args.first().is_none_or(|arg| arg != "--request-timeout") {
+        return Ok(args);
     }
+    ensure!(timeout.is_none(), "duplicate --request-timeout");
+    let [_, seconds, rest @ ..] = args else {
+        bail!("--request-timeout requires positive seconds");
+    };
+    *timeout = Some(
+        seconds
+            .to_str()
+            .and_then(|seconds| seconds.parse().ok())
+            .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
+            .filter(|seconds| !seconds.is_zero())
+            .context("--request-timeout requires positive seconds")?,
+    );
+    Ok(rest)
+}
+
+/// Parse shared mount arguments, including the resource and tool request timeout.
+/// The timeout can precede positional arguments or appear in the mount options before the stdio command.
+pub fn parse_mount(args: &[OsString]) -> Result<(&Path, Vec<Server>, Duration)> {
+    let mut timeout = None;
+    let args = take_request_timeout(args, &mut timeout)?;
+    let [first, options @ ..] = args else {
+        bail!("expected MCP server options");
+    };
+    let named_options = take_request_timeout(options, &mut timeout)?;
+    if let [flag, specs @ ..] = named_options
+        && flag == "--server"
+    {
+        let mut names = HashSet::new();
+        let mut servers = Vec::new();
+        for spec in specs.split(|arg| arg == "--server") {
+            let [name, uri, options @ ..] = spec else {
+                bail!("--server requires NAME and URI");
+            };
+            let name = name.to_str().context("server name must be UTF-8")?;
+            ensure!(!name.is_empty(), "server name must not be empty");
+            ensure!(names.insert(name), "duplicate server name {name}");
+            servers.push(Server::parse(
+                Some(name.into()),
+                uri,
+                options,
+                &mut timeout,
+            )?);
+        }
+        return Ok((
+            Path::new(first),
+            servers,
+            timeout.unwrap_or(DEFAULT_REQUEST_TIMEOUT),
+        ));
+    }
+    let [mount, options @ ..] = options else {
+        bail!("expected MCP server options");
+    };
+    let server = Server::parse(None, first, options, &mut timeout)?;
+    Ok((
+        Path::new(mount),
+        vec![server],
+        timeout.unwrap_or(DEFAULT_REQUEST_TIMEOUT),
+    ))
 }
 
 struct StartupFailure {
@@ -133,7 +186,7 @@ async fn start_server(
     token: Option<String>,
     token_envs: &[String],
     mut cancelled: watch::Receiver<()>,
-    helper: &Path,
+    tools: &ToolForm,
     paths: tree::Paths,
 ) -> Result<(Option<String>, tree::Tree, mcp::Session), StartupFailure> {
     let label = server.name.as_deref().unwrap_or("MCP server");
@@ -150,7 +203,7 @@ async fn start_server(
     let discover = async {
         tokio::time::timeout(
             mcp::TIMEOUT,
-            mcp::catalog(service.peer(), &server.resources, helper, paths),
+            mcp::catalog(service.peer(), &server.resources, tools, paths),
         )
         .await?
     };
@@ -191,15 +244,16 @@ async fn stop_servers(services: Vec<mcp::Session>) -> Result<()> {
 
 pub(crate) async fn start_servers(
     servers: Vec<Server>,
-    helper: &Path,
+    naming: NamingPolicy,
+    tools: ToolForm,
 ) -> Result<(tree::Tree, Sessions)> {
     ensure!(!servers.is_empty(), "at least one MCP server is required");
     ensure!(
         servers.len() == 1 || servers.iter().all(|server| server.name.is_some()),
         "multiple MCP servers require names"
     );
-    let paths = tree::Paths::for_mount(servers.len(), servers[0].name.is_some())?;
-    let helper: Arc<Path> = Arc::from(helper);
+    let names = servers.iter().filter_map(|server| server.name.as_deref());
+    let paths = tree::Paths::for_mount_options(servers.len(), names, naming, &tools)?;
     let tokens: Vec<_> = servers
         .iter()
         .map(Server::bearer_token)
@@ -215,11 +269,11 @@ pub(crate) async fn start_servers(
     {
         let token_envs = token_envs.clone();
         let cancelled = cancelled.clone();
-        let helper = helper.clone();
+        let tools = tools.clone();
         pending.spawn(async move {
             (
                 index,
-                start_server(server, token, &token_envs, cancelled, &helper, paths).await,
+                start_server(server, token, &token_envs, cancelled, &tools, paths).await,
             )
         });
     }
@@ -265,7 +319,7 @@ pub(crate) async fn start_servers(
         )
     };
     let tree = tree.and_then(|mut tree| {
-        tree.add_search(&helper)?;
+        tree.finish(&tools)?;
         Ok(tree)
     });
     match tree {
@@ -286,6 +340,7 @@ pub(crate) async fn start_servers(
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn failed_server_cancels_pending_startup() {
         let args = [
@@ -302,10 +357,10 @@ mod tests {
             "bad://unsupported",
         ]
         .map(OsString::from);
-        let (_, servers) = parse_mount(&args).unwrap();
+        let (_, servers, _) = parse_mount(&args).unwrap();
         let error = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            start_servers(servers, Path::new("mcpfs")),
+            start_servers(servers, NamingPolicy::Posix, ToolForm::Bash("mcpfs".into())),
         )
         .await
         .expect("failure should cancel the unresponsive peer")
@@ -336,7 +391,7 @@ mod tests {
             "file://b",
         ]
         .map(OsString::from);
-        let (mountpoint, servers) = parse_mount(&args).unwrap();
+        let (mountpoint, servers, _) = parse_mount(&args).unwrap();
         assert_eq!(mountpoint, Path::new("/mount"));
         let [local, remote] = servers.as_slice() else {
             panic!("expected two servers");
@@ -363,11 +418,62 @@ mod tests {
             "fixture",
         ]
         .map(OsString::from);
-        let (mountpoint, servers) = parse_mount(&args).unwrap();
+        let (mountpoint, servers, _) = parse_mount(&args).unwrap();
         assert_eq!(mountpoint, Path::new("/mount"));
         assert_eq!(servers[0].name, None);
         assert_eq!(servers[0].resources, ["file://a"]);
         assert_eq!(servers[0].command, ["fixture"]);
+    }
+
+    #[test]
+    fn request_timeout_is_positive_and_does_not_consume_stdio_arguments() {
+        let args = [
+            "--request-timeout",
+            "0.125",
+            "stdio://",
+            "/mount",
+            "--",
+            "program",
+            "--request-timeout",
+            "42",
+        ]
+        .map(OsString::from);
+        let (mount, servers, timeout) = parse_mount(&args).unwrap();
+        assert_eq!(mount, Path::new("/mount"));
+        assert_eq!(timeout, Duration::from_millis(125));
+        assert_eq!(servers[0].command, ["program", "--request-timeout", "42"]);
+        let args = [
+            "/mount",
+            "--request-timeout",
+            "2.5",
+            "--server",
+            "local",
+            "https://example.com",
+        ]
+        .map(OsString::from);
+        assert_eq!(parse_mount(&args).unwrap().2, Duration::from_millis(2500));
+        let args = [
+            "https://example.com",
+            "/mount",
+            "--resource",
+            "repo://item",
+            "--request-timeout",
+            "0.5",
+        ]
+        .map(OsString::from);
+        assert_eq!(parse_mount(&args).unwrap().2, Duration::from_millis(500));
+        let args = ["https://example.com", "/mount"].map(OsString::from);
+        assert_eq!(parse_mount(&args).unwrap().2, DEFAULT_REQUEST_TIMEOUT);
+        for invalid in ["0", "-1", "NaN", "inf", "foo"] {
+            let args = [
+                "https://example.com",
+                "/mount",
+                "--request-timeout",
+                invalid,
+            ]
+            .map(OsString::from);
+            assert!(parse_mount(&args).is_err());
+        }
     }
 
     #[test]

@@ -14,7 +14,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::ops::Range;
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
@@ -25,12 +25,13 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use crate::cache::{Cache, FetchTime};
 use crate::tree::{Kind, MIME, Node, Tree};
 
-pub use search::run as search_script;
+pub use search::{run as search_script, run_index as search_index};
 pub use session::{Server, Sessions, parse_mount};
-pub use tool::input as tool_input;
+pub use tool::{Descriptor, SearchRow, input as tool_input};
 
 pub const ROOT: u64 = tree::ROOT;
 pub const MAX_TOOL_INPUT: usize = 8 * 1024 * 1024;
+pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_OBSERVED_MIME_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -57,6 +58,58 @@ impl FileKind {
         match node.entry.kind {
             Kind::Directory => Self::Directory,
             _ => Self::File,
+        }
+    }
+}
+
+/// The role of a catalog inode, including skill resources and executable files.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InodeKind {
+    Directory,
+    Tool,
+    Search,
+    Resource,
+    SkillFile,
+}
+
+/// Name projection and lookup rules for the mounted namespace.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum NamingPolicy {
+    #[default]
+    Posix,
+    Windows,
+}
+
+/// Bytes exposed by tool and search inodes.
+#[derive(Clone)]
+pub enum ToolForm {
+    Bash(PathBuf),
+    Executable(Arc<[u8]>),
+}
+
+/// Catalog projection and the deadline for each resource read and tool call.
+pub struct MountOptions {
+    pub request_timeout: Duration,
+    pub naming: NamingPolicy,
+    pub tools: ToolForm,
+}
+
+impl MountOptions {
+    /// Linux scripts invoke the helper at this path, as seen by the client.
+    pub fn posix(helper: impl Into<PathBuf>) -> Self {
+        Self {
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            naming: NamingPolicy::Posix,
+            tools: ToolForm::Bash(helper.into()),
+        }
+    }
+
+    /// Every tool and search inode serves the same executable image.
+    pub fn windows(image: Arc<[u8]>) -> Self {
+        Self {
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            naming: NamingPolicy::Windows,
+            tools: ToolForm::Executable(image),
         }
     }
 }
@@ -197,15 +250,16 @@ pub struct Vfs {
     backends: Vec<Backend>,
     handles: Mutex<Handles>,
     open_budget: Option<OpenBudget>,
+    request_timeout: Duration,
     next: AtomicU64,
     mounted: SystemTime,
 }
 
 impl Vfs {
-    /// Discover the namespace, embed the helper path and apply any open-file limits.
+    /// Discover the namespace and apply the mount options and any open-file limits.
     pub async fn connect(
         servers: Vec<Server>,
-        helper: &Path,
+        options: MountOptions,
         limits: Option<OpenLimits>,
     ) -> anyhow::Result<(Arc<Self>, Sessions)> {
         let open_budget = if let Some(limits) = limits {
@@ -221,7 +275,12 @@ impl Vfs {
         } else {
             None
         };
-        let (tree, sessions) = session::start_servers(servers, helper).await?;
+        anyhow::ensure!(
+            !options.request_timeout.is_zero(),
+            "request timeout must be positive"
+        );
+        let (tree, sessions) =
+            session::start_servers(servers, options.naming, options.tools).await?;
         let backends = sessions
             .0
             .iter()
@@ -235,6 +294,7 @@ impl Vfs {
             backends,
             handles: Mutex::default(),
             open_budget,
+            request_timeout: options.request_timeout,
             next: AtomicU64::new(1),
             mounted: SystemTime::now(),
         };
@@ -253,7 +313,7 @@ impl Vfs {
         let ino = match name.to_str() {
             Some(".") => parent,
             Some("..") => dir.parent,
-            Some(name) => dir.child(name).ok_or(FsError::NotFound)?,
+            Some(name) => self.tree.child(dir, name).ok_or(FsError::NotFound)?,
             None => return Err(FsError::NotFound),
         };
         self.attr(ino, None)
@@ -263,8 +323,8 @@ impl Vfs {
         let node = self.node(ino)?;
         let (perm, size, modified) = match &node.entry.kind {
             Kind::Directory => (0o500, 0, self.mounted),
-            Kind::Tool(tool) => (0o500, tool.script.len() as u64, self.mounted),
-            Kind::Search(script) => (0o500, script.len() as u64, self.mounted),
+            Kind::Tool(tool) => (0o500, tool.executable.image.len() as u64, self.mounted),
+            Kind::Search(executable) => (0o500, executable.image.len() as u64, self.mounted),
             Kind::Resource(_) => {
                 let handles = self.handles.lock().unwrap();
                 let (size, modified) = fh
@@ -337,13 +397,13 @@ impl Vfs {
             .transpose()?;
         let (bytes, metadata) = match &node.entry.kind {
             Kind::Directory => unreachable!(),
-            Kind::Tool(tool) => (tool.script.clone(), None),
-            Kind::Search(script) => (script.clone(), None),
+            Kind::Tool(tool) => (tool.executable.image.clone(), None),
+            Kind::Search(executable) => (executable.image.clone(), None),
             Kind::Resource(resource) => {
                 let backend = &self.backends[node.server];
                 let data = backend
                     .cache
-                    .read(&backend.client, resource)
+                    .read(&backend.client, resource, self.request_timeout)
                     .await
                     .map_err(|e| {
                         eprintln!("mcpfs: resources/read: {e:#}");
@@ -470,6 +530,32 @@ impl Vfs {
         Ok(names)
     }
 
+    /// Identify an inode without opening it or sending an MCP request.
+    pub fn inode_kind(&self, ino: u64) -> Result<InodeKind, FsError> {
+        let entry = &self.node(ino)?.entry;
+        Ok(match entry.kind {
+            Kind::Directory => InodeKind::Directory,
+            Kind::Tool(_) => InodeKind::Tool,
+            Kind::Search(_) => InodeKind::Search,
+            Kind::Resource(_) if entry.skill_file => InodeKind::SkillFile,
+            Kind::Resource(_) => InodeKind::Resource,
+        })
+    }
+
+    /// Return the immutable descriptor of an open executable tool or search file.
+    pub fn open_descriptor(&self, ino: u64, fh: u64) -> Result<Arc<[u8]>, FsError> {
+        let executable = match &self.node(ino)?.entry.kind {
+            Kind::Tool(tool) => &tool.executable,
+            Kind::Search(executable) => executable,
+            _ => return Err(FsError::NotTool),
+        };
+        let open = self.handles.lock().unwrap();
+        if !open.open.get(&fh).is_some_and(|file| file.ino == ino) {
+            return Err(FsError::BadHandle);
+        }
+        executable.descriptor.clone().ok_or(FsError::NotTool)
+    }
+
     pub fn validate_tool(&self, ino: u64, fh: u64) -> Result<(), FsError> {
         if !matches!(
             self.tree.node(ino).map(|node| &node.entry.kind),
@@ -490,13 +576,41 @@ impl Vfs {
         fh: u64,
         arguments: Map<String, Value>,
     ) -> Result<ToolOutput, FsError> {
+        self.invoke_inner(ino, fh, arguments, None).await
+    }
+
+    /// Invoke an open tool and send MCP cancellation when the adapter closes its handle.
+    pub async fn invoke_cancellable(
+        &self,
+        ino: u64,
+        fh: u64,
+        arguments: Map<String, Value>,
+        cancelled: tokio::sync::oneshot::Receiver<()>,
+    ) -> Result<ToolOutput, FsError> {
+        self.invoke_inner(ino, fh, arguments, Some(cancelled)).await
+    }
+
+    async fn invoke_inner(
+        &self,
+        ino: u64,
+        fh: u64,
+        arguments: Map<String, Value>,
+        cancelled: Option<tokio::sync::oneshot::Receiver<()>>,
+    ) -> Result<ToolOutput, FsError> {
         self.validate_tool(ino, fh)?;
         let node = self.node(ino)?;
         let Kind::Tool(tool) = &node.entry.kind else {
             return Err(FsError::NotTool);
         };
         let backend = &self.backends[node.server];
-        let result = mcp::call(&backend.client, &tool.name, arguments).await;
+        let result = mcp::call(
+            &backend.client,
+            &tool.name,
+            arguments,
+            self.request_timeout,
+            cancelled,
+        )
+        .await;
         // A failed tool call may also have changed remote state.
         backend.cache.clear();
         Ok(result.unwrap_or_else(|error| ToolOutput {

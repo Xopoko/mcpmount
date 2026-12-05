@@ -1,29 +1,37 @@
 // Modified in mcpmount, a project based on openai/mcpfs.
+#[cfg(target_os = "linux")]
 mod fs;
 
-use std::ffi::OsString;
 use std::process::ExitCode;
 
-use anyhow::{Context, Result, ensure};
-use fuser::MountOption;
-use mcpfs_vfs::{Vfs, parse_mount};
-use tokio::runtime::Runtime;
+#[cfg(target_os = "linux")]
+use {
+    anyhow::{Context, Result, ensure},
+    fuser::MountOption,
+    mcpfs_vfs::{MountOptions, Vfs, parse_mount},
+    std::ffi::OsString,
+    tokio::runtime::Runtime,
+};
 
+#[cfg(target_os = "linux")]
 const USAGE: &str = "\
-mcpfs-fusefs mount SERVER_URI MOUNTPOINT [--resource URI]... [-- PROGRAM ARG...]
-mcpfs-fusefs mount MOUNTPOINT --server NAME URI [--resource URI]... [--bearer-token-env VAR] [--command PROGRAM ARG...] [--server NAME URI ...]...
+mcpfs-fusefs mount [--request-timeout SECONDS] SERVER_URI MOUNTPOINT [--resource URI]... [-- PROGRAM ARG...]
+mcpfs-fusefs mount [--request-timeout SECONDS] MOUNTPOINT --server NAME URI [--resource URI]... [--bearer-token-env VAR] [--command PROGRAM ARG...] [--server NAME URI ...]...
 
 In a named mount, --command consumes arguments up to the next --server.";
 
+#[cfg(target_os = "linux")]
 fn mount(args: &[OsString]) -> Result<bool> {
-    let (mountpoint, servers) = parse_mount(args)?;
+    let (mountpoint, servers, request_timeout) = parse_mount(args)?;
     ensure!(
         mountpoint.is_dir(),
         "mountpoint must be an existing directory"
     );
     let rt = Runtime::new()?;
     let helper = std::env::current_exe()?;
-    let (vfs, sessions) = rt.block_on(Vfs::connect(servers, &helper, None))?;
+    let mut options = MountOptions::posix(helper);
+    options.request_timeout = request_timeout;
+    let (vfs, sessions) = rt.block_on(Vfs::connect(servers, options, None))?;
     let fs = fs::Mount::new(vfs, rt.handle().clone());
     let mounted = fuser::mount2(
         fs,
@@ -43,6 +51,7 @@ fn mount(args: &[OsString]) -> Result<bool> {
     Ok(true)
 }
 
+#[cfg(target_os = "linux")]
 fn run() -> Result<bool> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     match args.as_slice() {
@@ -55,6 +64,7 @@ fn run() -> Result<bool> {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn main() -> ExitCode {
     match run() {
         Ok(true) => ExitCode::SUCCESS,
@@ -64,4 +74,10 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn main() -> ExitCode {
+    eprintln!("mcpfs-fusefs: Linux only");
+    ExitCode::FAILURE
 }

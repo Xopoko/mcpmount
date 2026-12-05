@@ -1,44 +1,53 @@
 // Modified in mcpmount, a project based on openai/mcpfs.
+#[cfg(target_os = "linux")]
 mod fs;
+#[cfg(target_os = "linux")]
 mod transport;
 
-use std::ffi::OsString;
-use std::fs::{remove_file, symlink_metadata};
-use std::io;
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::{FileTypeExt, MetadataExt};
-use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::thread;
 
-use anyhow::{Context, Result, ensure};
-use mcpfs_vfs::{OpenLimits, Vfs, parse_mount};
-use signal_hook_registry::SigId;
-use tokio::io::AsyncReadExt;
-use tokio::runtime::Runtime;
-use tokio::sync::oneshot;
-use vhost::vhost_user::Listener;
+#[cfg(target_os = "linux")]
+use {
+    anyhow::{Context, Result, ensure},
+    mcpfs_vfs::{MountOptions, OpenLimits, Vfs, parse_mount},
+    signal_hook_registry::SigId,
+    std::ffi::OsString,
+    std::fs::{remove_file, symlink_metadata},
+    std::io,
+    std::os::fd::AsRawFd,
+    std::os::unix::fs::{FileTypeExt, MetadataExt},
+    std::os::unix::net::{UnixListener, UnixStream},
+    std::path::{Path, PathBuf},
+    std::thread,
+    tokio::io::AsyncReadExt,
+    tokio::runtime::Runtime,
+    tokio::sync::oneshot,
+    vhost::vhost_user::Listener,
+};
 
+#[cfg(target_os = "linux")]
 const USAGE: &str = "Usage:
-  mcpfs-virtiofs --guest-helper PATH [--uid UID] [--gid GID] URL SOCKET [options]
-  mcpfs-virtiofs --guest-helper PATH [--uid UID] [--gid GID] SOCKET --server NAME URL [options] ...
+  mcpfs-virtiofs --guest-helper PATH [--uid UID] [--gid GID] [--request-timeout SECONDS] URL SOCKET [options]
+  mcpfs-virtiofs --guest-helper PATH [--uid UID] [--gid GID] [--request-timeout SECONDS] SOCKET --server NAME URL [options] ...
 
 Use the existing mcpfs mount options with a Unix socket path in place of the
 mountpoint. PATH is the absolute path to the mcpfs helper inside the guest.
 UID and GID default to the daemon's effective user and group IDs.";
 
+#[cfg(target_os = "linux")]
 const OPEN_LIMITS: OpenLimits = OpenLimits {
     handles: 1024,
     snapshot_bytes: 64 * 1024 * 1024,
 };
 
+#[cfg(target_os = "linux")]
 struct Socket {
     path: PathBuf,
     device: u64,
     inode: u64,
 }
 
+#[cfg(target_os = "linux")]
 impl Socket {
     fn bind(path: &Path) -> Result<(Self, Listener)> {
         // SAFETY: only the main thread exists during bind. The private mode is
@@ -66,6 +75,7 @@ impl Socket {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for Socket {
     fn drop(&mut self) {
         if let Ok(metadata) = symlink_metadata(&self.path)
@@ -78,8 +88,10 @@ impl Drop for Socket {
     }
 }
 
+#[cfg(target_os = "linux")]
 struct ShutdownSignals(Vec<SigId>);
 
+#[cfg(target_os = "linux")]
 impl ShutdownSignals {
     fn register() -> io::Result<(Self, UnixStream)> {
         let (receiver, sender) = UnixStream::pair()?;
@@ -105,6 +117,7 @@ impl ShutdownSignals {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for ShutdownSignals {
     fn drop(&mut self) {
         for id in self.0.drain(..) {
@@ -113,6 +126,7 @@ impl Drop for ShutdownSignals {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn run(args: &[OsString]) -> Result<ExitCode> {
     if matches!(args, [arg] if arg == "--help" || arg == "-h") {
         println!("{USAGE}");
@@ -143,7 +157,9 @@ fn run(args: &[OsString]) -> Result<ExitCode> {
             .with_context(|| format!("{} requires a numeric ID", flag.to_string_lossy()))?;
         mount_args = rest;
     }
-    let (socket, servers) = parse_mount(mount_args)?;
+    let (socket, servers, request_timeout) = parse_mount(mount_args)?;
+    let mut options = MountOptions::posix(helper);
+    options.request_timeout = request_timeout;
     let (_signals, shutdown) = ShutdownSignals::register()?;
     let (socket, mut listener) = Socket::bind(socket)?;
 
@@ -162,7 +178,7 @@ fn run(args: &[OsString]) -> Result<ExitCode> {
         let (vfs, sessions) = tokio::select! {
             biased;
             signal = &mut shutdown => return signal,
-            result = Vfs::connect(servers, helper, Some(OPEN_LIMITS)) => result?,
+            result = Vfs::connect(servers, options, Some(OPEN_LIMITS)) => result?,
         };
         let fs = fs::GuestFs::new(vfs, runtime.handle().clone(), uid, gid);
         let serve = async move {
@@ -190,6 +206,7 @@ fn run(args: &[OsString]) -> Result<ExitCode> {
     })
 }
 
+#[cfg(target_os = "linux")]
 fn main() -> ExitCode {
     match run(&std::env::args_os().skip(1).collect::<Vec<_>>()) {
         Ok(code) => code,
@@ -198,4 +215,10 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn main() -> ExitCode {
+    eprintln!("mcpfs-virtiofs: Linux only");
+    ExitCode::FAILURE
 }

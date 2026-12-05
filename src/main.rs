@@ -1,6 +1,10 @@
 // Modified in mcpmount, a project based on openai/mcpfs.
 use std::process::ExitCode;
 
+#[cfg(any(windows, test))]
+mod shim;
+
+#[cfg(target_os = "linux")]
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     match mcpfs::run_helper(&args) {
@@ -11,4 +15,22 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+#[cfg(windows)]
+fn main() -> ExitCode {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    match shim::run(&args) {
+        Ok(code) => code,
+        Err(error) => {
+            eprintln!("mcpfs: {error:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn main() -> ExitCode {
+    eprintln!("mcpfs: supported on Linux and Windows");
+    ExitCode::FAILURE
 }

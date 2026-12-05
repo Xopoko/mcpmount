@@ -1,4 +1,7 @@
 // Modified in mcpmount, a project based on openai/mcpfs.
+#[cfg(any(windows, test))]
+pub(crate) mod windows;
+
 use std::io;
 use std::process::Stdio;
 use std::time::Duration;

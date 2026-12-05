@@ -710,6 +710,8 @@ dependencies = [
  "anyhow",
  "mcpfs-ioctl",
  "mcpfs-vfs",
+ "serde_json",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -736,6 +738,7 @@ dependencies = [
  "nix 0.29.0",
  "serde_json",
  "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -747,11 +750,14 @@ dependencies = [
  "futures",
  "reqwest",
  "rmcp",
+ "serde",
  "serde_json",
  "sha2",
  "sse-stream",
+ "tempfile",
  "tokio",
  "url",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

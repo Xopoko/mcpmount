@@ -1,4 +1,6 @@
+#![cfg(target_os = "linux")]
 // Modified in mcpmount, a project based on openai/mcpfs.
+
 use std::path::Path;
 use std::process::Command;
 

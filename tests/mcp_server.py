@@ -309,7 +309,9 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             return
         params = req.get("params", {})
-        if "--stall-post" in sys.argv and method == "tools/call" and params["name"] == "do_stuff":
+        if (
+            "--stall-post" in sys.argv and method == "tools/call" and params["name"] == "do_stuff"
+        ) or ("--stall-resource-post" in sys.argv and method == "resources/read"):
             print("stalled", flush=True)
             threading.Event().wait(30)
             return

@@ -15,11 +15,13 @@ base64 = "0.22"
 futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 libc = "0.2"
 rmcp = { version = "=3.6.0", default-features = false }
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 tempfile = "3"
 tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 url = "2"
+windows-sys = "0.61.2"
 
 [package]
 name = "mcpfs"
@@ -33,3 +35,10 @@ description = "Common command helpers for MCP filesystems"
 anyhow.workspace = true
 mcpfs-ioctl = { path = "ioctl" }
 mcpfs-vfs = { path = "vfs" }
+
+[target.'cfg(windows)'.dependencies]
+serde_json.workspace = true
+windows-sys = { workspace = true, features = ["Win32_System_Console"] }
+
+[dev-dependencies]
+serde_json.workspace = true

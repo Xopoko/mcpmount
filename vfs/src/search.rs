@@ -20,29 +20,28 @@ fn attr<'a>(entry: &'a Entry, name: &str) -> Option<&'a str> {
     std::str::from_utf8(entry.attrs.get(name)?).ok()
 }
 
-fn write_row(
-    script: &mut dyn Write,
+fn searchable(
     path: &str,
     namespace: &str,
     entry: &Entry,
     budget: &CatalogBudget,
-) -> Result<()> {
+) -> Result<Option<String>> {
     let uri = attr(entry, URI);
     let mut name = attr(entry, NAME);
     let mut description = attr(entry, DESCRIPTION);
     let mut displayed = path.rsplit('/').next().unwrap_or(path);
     let frontmatter;
     match namespace {
-        "tools" if name.is_none() => return Ok(()),
+        "tools" if name.is_none() => return Ok(None),
         "resources" => {
             let Some(uri) = uri else {
-                return Ok(());
+                return Ok(None);
             };
             name = name.or(Some(uri));
         }
         "skills" => {
             let Some(skill_root) = uri.and_then(|uri| uri.strip_suffix("/SKILL.md")) else {
-                return Ok(());
+                return Ok(None);
             };
             frontmatter = entry
                 .attrs
@@ -72,10 +71,77 @@ fn write_row(
         searchable.push('\0');
         searchable.push_str(&value.to_lowercase());
     }
-    script.write_all(b"#")?;
-    serde_json::to_writer(&mut *script, &(path, searchable))?;
-    script.write_all(b"\n")?;
+    Ok(Some(searchable))
+}
+
+fn visit(
+    tree: &Tree,
+    root: u64,
+    prefix: &str,
+    budget: &CatalogBudget,
+    mut row: impl FnMut(&str, &str, &str) -> Result<()>,
+) -> Result<()> {
+    let root = tree.node(root).context("missing search root")?;
+    for namespace in NAMESPACES {
+        let Some(dir) = tree.child(root, namespace).and_then(|ino| tree.node(ino)) else {
+            continue;
+        };
+        let mut path = format!("{prefix}{namespace}");
+        // Reuse the path buffer, even when the catalog contains deep hierarchies.
+        let mut stack = vec![(path.len(), dir.children.iter())];
+        while let Some((prefix, children)) = stack.last_mut() {
+            let Some((name, ino)) = children.next() else {
+                stack.pop();
+                continue;
+            };
+            let node = tree.node(*ino).context("missing catalog node")?;
+            path.truncate(*prefix);
+            path.push('/');
+            path.push_str(name);
+            if let Some(searchable) = searchable(&path, namespace, &node.entry, budget)? {
+                row(namespace, &path, &searchable)?;
+            }
+            if !node.children.is_empty() {
+                stack.push((path.len(), node.children.iter()));
+            }
+        }
+    }
     Ok(())
+}
+
+pub(crate) fn descriptor(
+    tree: &Tree,
+    root: u64,
+    prefix: &str,
+    budget: &CatalogBudget,
+) -> Result<Vec<u8>> {
+    #[derive(serde::Serialize)]
+    struct Row<'a> {
+        namespace: &'a str,
+        path: &'a str,
+        searchable: &'a str,
+    }
+    budget.write_bytes(|out| {
+        out.write_all(br#"{"version":1,"kind":"search","command":"search.exe","index":["#)?;
+        let mut first = true;
+        visit(tree, root, prefix, budget, |namespace, path, searchable| {
+            if !first {
+                out.write_all(b",")?;
+            }
+            first = false;
+            serde_json::to_writer(
+                &mut *out,
+                &Row {
+                    namespace,
+                    path,
+                    searchable,
+                },
+            )?;
+            Ok(())
+        })?;
+        out.write_all(b"]}")?;
+        Ok(())
+    })
 }
 
 /// Generate one executable with a catalog snapshot in shell comments after exec.
@@ -90,34 +156,20 @@ pub(crate) fn script(executable: &Path, tree: &Tree, budget: &CatalogBudget) -> 
     header.extend_from_slice(b" search \"$0\" \"$@\"\n\n# Catalog snapshot\n");
     budget.write_bytes(|out| {
         out.write_all(&header)?;
-        let root = tree.node(ROOT).context("missing mount root")?;
-        for namespace in NAMESPACES {
-            let Some(dir) = root.child(namespace).and_then(|ino| tree.node(ino)) else {
-                continue;
-            };
-            let mut path = namespace.to_owned();
-            // Reuse the path buffer, even when the catalog contains deep hierarchies.
-            let mut stack = vec![(path.len(), dir.children.iter())];
-            while let Some((prefix, children)) = stack.last_mut() {
-                let Some((name, ino)) = children.next() else {
-                    stack.pop();
-                    continue;
-                };
-                let node = tree.node(*ino).context("missing catalog node")?;
-                path.truncate(*prefix);
-                path.push('/');
-                path.push_str(name);
-                write_row(out, &path, namespace, &node.entry, budget)?;
-                if !node.children.is_empty() {
-                    stack.push((path.len(), node.children.iter()));
-                }
-            }
-        }
-        Ok(())
+        visit(tree, ROOT, "", budget, |_, path, searchable| {
+            out.write_all(b"#")?;
+            serde_json::to_writer(&mut *out, &(path, searchable))?;
+            out.write_all(b"\n")?;
+            Ok(())
+        })
     })
 }
 
-pub fn run(script: &Path, args: &[OsString]) -> Result<bool> {
+fn run_with(
+    args: &[OsString],
+    mut out: impl Write,
+    search: impl FnOnce(&[bool; NAMESPACES.len()], &str, &mut dyn Write) -> Result<()>,
+) -> Result<bool> {
     let mut scopes = [false; NAMESPACES.len()];
     let mut query = None;
     let mut options = true;
@@ -126,7 +178,8 @@ pub fn run(script: &Path, args: &[OsString]) -> Result<bool> {
         if options {
             match arg {
                 "-h" | "--help" => {
-                    println!("{USAGE}");
+                    writeln!(out, "{USAGE}")?;
+                    out.flush()?;
                     return Ok(true);
                 }
                 "--" => {
@@ -151,28 +204,59 @@ pub fn run(script: &Path, args: &[OsString]) -> Result<bool> {
         .filter(|query| !query.is_empty())
         .context(USAGE)?
         .to_lowercase();
-    let mut catalog = BufReader::new(File::open(script).context("opening mounted search script")?);
-    let mut out = BufWriter::new(io::stdout().lock());
     if !scopes.contains(&true) {
         scopes.fill(true);
     }
-    let mut line = String::new();
-    while catalog.read_line(&mut line)? != 0 {
-        if line.starts_with(ROW) {
-            let (path, searchable): (String, String) =
-                serde_json::from_str(&line[1..]).context("invalid mounted search catalog")?;
-            let namespace = path.split('/').next().unwrap_or_default();
-            if NAMESPACES
-                .iter()
-                .zip(scopes)
-                .any(|(name, enabled)| *name == namespace && enabled)
-                && searchable.contains(&query)
-            {
-                writeln!(out, "{path}")?;
-            }
-        }
-        line.clear();
-    }
+    search(&scopes, &query, &mut out)?;
     out.flush()?;
     Ok(true)
+}
+
+fn matches(
+    namespace: &str,
+    searchable: &str,
+    scopes: &[bool; NAMESPACES.len()],
+    query: &str,
+) -> bool {
+    NAMESPACES
+        .iter()
+        .zip(scopes)
+        .any(|(name, enabled)| *name == namespace && *enabled)
+        && searchable.contains(query)
+}
+
+pub fn run(script: &Path, args: &[OsString]) -> Result<bool> {
+    run_with(
+        args,
+        BufWriter::new(io::stdout().lock()),
+        |scopes, query, out| {
+            let mut catalog =
+                BufReader::new(File::open(script).context("opening mounted search script")?);
+            let mut line = String::new();
+            while catalog.read_line(&mut line)? != 0 {
+                if line.starts_with(ROW) {
+                    let (path, searchable): (String, String) = serde_json::from_str(&line[1..])
+                        .context("invalid mounted search catalog")?;
+                    let namespace = path.split('/').next().unwrap_or_default();
+                    if matches(namespace, &searchable, scopes, query) {
+                        writeln!(out, "{path}")?;
+                    }
+                }
+                line.clear();
+            }
+            Ok(())
+        },
+    )
+}
+
+/// Run the search CLI over a mounted executable's descriptor index.
+pub fn run_index(index: &[crate::SearchRow], args: &[OsString], out: impl Write) -> Result<bool> {
+    run_with(args, out, |scopes, query, out| {
+        for row in index {
+            if matches(&row.namespace, &row.searchable, scopes, query) {
+                writeln!(out, "{}", row.path)?;
+            }
+        }
+        Ok(())
+    })
 }

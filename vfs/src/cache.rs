@@ -152,8 +152,15 @@ impl Cache {
         });
     }
 
-    pub(crate) async fn read(&self, client: &Client, resource: &Resource) -> Result<Data> {
-        let data = self.get(resource, mcp::read(client, resource)).await?;
+    pub(crate) async fn read(
+        &self,
+        client: &Client,
+        resource: &Resource,
+        timeout: Duration,
+    ) -> Result<Data> {
+        let data = self
+            .get(resource, mcp::read(client, resource, timeout))
+            .await?;
         self.record_read(&resource.uri, &data);
         Ok(data)
     }

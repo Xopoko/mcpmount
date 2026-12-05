@@ -23,7 +23,7 @@ mcpfs-winfsp mount M: --server docs https://developers.openai.com/mcp --server l
 
 - The mountpoint is a drive letter (`M:`) or a directory path that does not exist yet and whose parent exists. WinFsp creates and removes the directory.
 - The mount is read-only and runs in the foreground. Ctrl+C (or ending the process) unmounts it and closes the MCP sessions.
-- Arguments after the mountpoint are the same as on Linux and are parsed by the shared `parse_mount`. `--request-timeout SECONDS` sets the per-request timeout for `resources/read` and `tools/call` on every adapter. The default stays 5 seconds.
+- Arguments after the mountpoint are the same as on Linux and are parsed by the shared `parse_mount`. `--request-timeout SECONDS` sets the per-request timeout for `resources/read` and `tools/call` on every adapter. The default is 5 seconds. The flag may precede the positional mount arguments or appear among the mount options before a stdio command.
 - Only the mounting user may access the volume. The security descriptor grants that user read and execute access, and SYSTEM read access.
 - Stdio servers are resolved on Windows through `PATH` and `PATHEXT`, so `npx`, `uvx` and other `.cmd` launchers work. Child processes start without a console window.
 
@@ -34,9 +34,9 @@ The layout matches Linux: `search`, `tools\`, `resources\`, `skills\`, per-serve
 - Every tool is `<name>.exe`. The root and per-server search commands are `search.exe`. Git Bash, PowerShell and cmd find `tools\foo.exe` when called as `tools/foo` or `tools\foo`.
 - Merged-view collisions use `<server>~<name>` instead of `<server>:<name>`. A literal `~` in a source name is already percent-encoded, so the form cannot clash with a real name.
 - On top of the POSIX encoding, each published component also percent-encodes `< > : " \ | ? *`, control bytes, and a trailing dot or space. If the part before the first dot is a reserved device name (`CON`, `PRN`, `AUX`, `NUL`, `COM0`–`COM9`, `LPT0`–`LPT9`, the superscript-digit variants, `CONIN$`, `CONOUT$`), the first character is encoded too, case-insensitively. For example, `nul.txt` becomes `%6Eul.txt`.
-- The volume preserves case but matches names case-insensitively, as Win32 tools expect. When siblings differ only by case, the first in sorted order keeps its name. The others percent-encode their uppercase ASCII letters and, if still colliding, their non-ASCII bytes.
-- Component and path limits use UTF-16 lengths: at most 255 per component and 200 per path relative to the mount root, so drive-letter mounts stay under `MAX_PATH`. Longer names use the existing `~sha256-` and `~uri-` shortening, with `.exe` kept on tools.
-- The search index stores the published Windows paths with `/` separators.
+- The volume preserves case but matches names case-insensitively, as Win32 tools expect. When siblings differ only by case, the first in sorted order keeps its name. The others percent-encode their uppercase ASCII letters. Non-ASCII UTF-8 bytes are already escaped by the POSIX rules. If the spelling still collides, the first ASCII letter is escaped, with hash shortening as the final fallback.
+- Component and path limits use UTF-16 lengths: at most 255 per component and 200 per path relative to the mount root, so drive-letter mounts stay under `MAX_PATH`. Longer names use the existing `~sha256-` and `~uri-` shortening, with `.exe` kept on tools. Named mounts limit server labels to 80 UTF-16 units and reserve space for their prefixes. Resource paths leave room for `~value`. Long skill roots are shortened together with their files. A skill whose relative hierarchy still cannot fit reports a mount error.
+- The search index stores the published paths relative to the mount root with `/` separators. Root search uses merged views and per-server search uses that server's view.
 - Extended attributes are not exposed. Tool metadata is available through `--help`.
 
 ## Files
@@ -63,12 +63,12 @@ The shim opens its own image with `GENERIC_READ` (`GetModuleFileNameW`), and the
 - Final statuses match Linux RUN: `1` JSON success, `2` tool or RPC error (JSON diagnostics), `3` verbatim text (a JSON string).
 - RUN seals the arguments (at most 8 MiB, one JSON object) and starts the call on the Tokio runtime. It never waits for the MCP server inside the WinFsp dispatcher. Invalid input resolves immediately with status `2`.
 - WAIT blocks for at most 250 ms and only while a wait slot is free. Otherwise it returns `0` at once, and the shim sleeps briefly before asking again.
-- Closing the handle cancels a running call and frees its state and buffered output. One RUN is allowed per open, as on Linux.
-- The descriptor is versioned UTF-8 JSON: `version` (1), `kind` (`tool` or `search`), `name` (MCP tool name), `command` (published file name), `help` (the same text Linux puts in the script header), `default_stdin` (`{}` or `-`), `options` (field name → value type, as in the bash `set_value_type` table) and `fallback`. For `search`, it carries the search index instead of the tool fields.
+- Closing the handle wakes a pending WAIT, frees the open's buffers and requests MCP cancellation if RUN already sent the call. One RUN is allowed per open, as on Linux.
+- The descriptor is versioned UTF-8 JSON: `version` (1), `kind` (`tool` or `search`), `name` (MCP tool name), `command` (published file name), `help` (the same text Linux puts in the script header), `default_stdin` (`{}` or `-`), `options` (field name → value type, as in the bash `set_value_type` table) and `fallback`. If a merged alias has a different file name, its descriptor carries that alias name. For `search`, the descriptor contains `version`, `kind`, `command`, and an `index` of rows with `namespace`, `path`, and `searchable`.
 
 ## Shim behaviour
 
-`mcpfs.exe` running under any tool name follows the Linux tool script exactly. `--help` prints the help text. `--name VALUE` and `--name=VALUE` are typed by the descriptor table, and boolean flags may omit the value. `--pretty[=true|false]` and `--` work as on Linux, and one positional JSON object or JSON on stdin is accepted. When stdin is a console and the descriptor says `-`, the shim prints the same prompt as Linux. Output formatting and exit codes are the Linux helper's, via the shared `write_result`. Under `search.exe` it runs the Linux search command over the descriptor's index. Output is written as raw UTF-8 bytes. When stdout is a console, the console output code page is set to UTF-8.
+`mcpfs.exe` running under any tool name follows the Linux tool script exactly. `--help` prints the help text. `--name VALUE` and `--name=VALUE` are typed by the descriptor table, and boolean flags may omit the value. `--pretty[=true|false]` and `--` work as on Linux, and one positional JSON object or JSON on stdin is accepted. When stdin is a console and the descriptor says `-`, the shim prompts for a JSON object and uses Ctrl-Z followed by Enter on a native console, or Ctrl-D on a Unix-style terminal. Output formatting and exit codes are the Linux helper's, via the shared `write_result`. Under `search.exe` it runs the Linux search command over the descriptor's index. Output is written as raw UTF-8 bytes. When stdout is a console, the console output code page is set to UTF-8.
 
 ## Build and test
 
