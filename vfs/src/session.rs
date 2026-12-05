@@ -135,11 +135,27 @@ fn take_request_timeout<'a>(
 /// The timeout can precede positional arguments or appear in the mount options before the stdio command.
 pub fn parse_mount(args: &[OsString]) -> Result<(&Path, Vec<Server>, Duration)> {
     let mut timeout = None;
-    let args = take_request_timeout(args, &mut timeout)?;
+    // In the legacy named form the first token is a mountpoint, even if it
+    // spells an option. In the single-server form the second token is positional.
+    let args = if args.get(1).is_some_and(|arg| arg == "--server") {
+        args
+    } else {
+        take_request_timeout(args, &mut timeout)?
+    };
     let [first, options @ ..] = args else {
         bail!("expected MCP server options");
     };
-    let named_options = take_request_timeout(options, &mut timeout)?;
+    let named_options = match options {
+        [flag, seconds, server, ..]
+            if flag == "--request-timeout"
+                && seconds != "--"
+                && seconds != "--resource"
+                && server == "--server" =>
+        {
+            take_request_timeout(options, &mut timeout)?
+        }
+        _ => options,
+    };
     if let [flag, specs @ ..] = named_options
         && flag == "--server"
     {
@@ -423,6 +439,34 @@ mod tests {
         assert_eq!(servers[0].name, None);
         assert_eq!(servers[0].resources, ["file://a"]);
         assert_eq!(servers[0].command, ["fixture"]);
+    }
+
+    #[test]
+    fn legacy_mountpoint_can_spell_request_timeout() {
+        for args in [
+            &[
+                "stdio://",
+                "--request-timeout",
+                "--",
+                "python3",
+                "server.py",
+            ][..],
+            &[
+                "--request-timeout",
+                "--server",
+                "fixture",
+                "stdio://",
+                "--command",
+                "python3",
+                "server.py",
+            ],
+        ] {
+            let args: Vec<_> = args.iter().map(OsString::from).collect();
+            let (mount, servers, timeout) = parse_mount(&args).unwrap();
+            assert_eq!(mount, Path::new("--request-timeout"));
+            assert_eq!(servers[0].command, ["python3", "server.py"]);
+            assert_eq!(timeout, DEFAULT_REQUEST_TIMEOUT);
+        }
     }
 
     #[test]

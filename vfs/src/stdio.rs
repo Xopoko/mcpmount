@@ -36,6 +36,8 @@ pub(crate) struct StdioTransport {
     child: Child,
     transport: AsyncRwTransport<RawClient, ChildStdout, ChildStdin>,
     catalog: CatalogRequests,
+    #[cfg(windows)]
+    write_order: windows::WriteOrder,
 }
 
 impl StdioTransport {
@@ -50,6 +52,8 @@ impl StdioTransport {
             child,
             transport: AsyncRwTransport::new(stdout, stdin),
             catalog: CatalogRequests::default(),
+            #[cfg(windows)]
+            write_order: windows::WriteOrder::default(),
         })
     }
 }
@@ -62,7 +66,10 @@ impl Transport<RoleClient> for StdioTransport {
         message: ClientJsonRpcMessage,
     ) -> impl Future<Output = io::Result<()>> + Send + 'static {
         self.catalog.sent(&message);
-        self.transport.send(message)
+        let write = self.transport.send(message);
+        #[cfg(windows)]
+        let write = self.write_order.queue(write);
+        write
     }
 
     async fn receive(&mut self) -> Option<ServerJsonRpcMessage> {
@@ -78,8 +85,11 @@ impl Transport<RoleClient> for StdioTransport {
     }
 
     async fn close(&mut self) -> io::Result<()> {
-        self.transport.close().await?;
-        match tokio::time::timeout(Duration::from_secs(3), self.child.wait()).await {
+        let graceful = async {
+            self.transport.close().await?;
+            self.child.wait().await
+        };
+        match tokio::time::timeout(Duration::from_secs(3), graceful).await {
             Ok(status) => status.map(|_| ()),
             Err(_) => self.child.kill().await,
         }

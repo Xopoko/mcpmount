@@ -77,7 +77,6 @@ pub(crate) struct Entry {
     pub(crate) kind: Kind,
     pub(crate) attrs: BTreeMap<&'static str, Vec<u8>>,
     pub(crate) size: u64,
-    pub(crate) skill_file: bool,
 }
 
 impl Entry {
@@ -107,7 +106,6 @@ impl Entry {
             kind,
             attrs,
             size: size.unwrap_or(0),
-            skill_file: false,
         }
     }
 
@@ -213,6 +211,7 @@ pub(crate) struct Paths {
     projections: usize,
     naming: NamingPolicy,
     windows_prefix: usize,
+    windows_skill_roots: BTreeMap<usize, String>,
 }
 
 impl Paths {
@@ -242,16 +241,12 @@ impl Paths {
         let mut paths = Self::with_limit(servers, named, node_limit)?;
         if let ToolForm::Executable(image) = tools {
             paths[0].bytes.charge(image.len())?;
-            let windows_prefix = windows_names::servers(names)?
-                .iter()
-                .map(|(label, directory)| {
-                    windows_names::units(label).max(windows_names::units(directory)) + 1
-                })
-                .max()
-                .unwrap_or(0);
-            for path in &mut paths {
+            let published = windows_names::servers(names)?;
+            for (index, path) in paths.iter_mut().enumerate() {
                 path.naming = naming;
-                path.windows_prefix = windows_prefix;
+                if let Some((_, directory)) = published.get(index) {
+                    path.windows_prefix = windows_names::units(directory) + 1;
+                }
             }
         }
         Ok(paths)
@@ -279,6 +274,7 @@ impl Paths {
                 projections: if named { 2 } else { 1 },
                 naming: NamingPolicy::Posix,
                 windows_prefix: 0,
+                windows_skill_roots: BTreeMap::new(),
             })
             .collect())
     }
@@ -370,16 +366,15 @@ impl Paths {
         }
     }
 
-    fn mirror_unlisted_windows_skills(&mut self) -> Result<()> {
+    fn project_windows_skills(&mut self) -> Result<Vec<usize>> {
         if self.naming != NamingPolicy::Windows {
-            return Ok(());
+            return Ok(Vec::new());
         }
-        let limit = windows_names::MAX_PATH - self.windows_prefix - "/~value".len();
-        for id in 0..self.entries.len() {
-            let resource = &self.entries[id];
-            if resource.skill_file {
-                continue;
-            }
+        let limit = windows_names::MAX_PATH - self.windows_prefix;
+        let entries = std::mem::take(&mut self.entries);
+        let roots = std::mem::take(&mut self.windows_skill_roots);
+        let mut skills = BTreeMap::<_, Vec<_>>::new();
+        for (id, resource) in entries.iter().enumerate() {
             let Some(uri) = resource
                 .attrs
                 .get(URI)
@@ -387,13 +382,35 @@ impl Paths {
             else {
                 continue;
             };
-            if uri.starts_with("skill://") {
-                let alias = windows_names::skill_path(uri, None, limit)?;
+            let root = roots
+                .get(&id)
+                .map(String::as_str)
+                .or_else(|| windows_names::legacy_skill_root(uri));
+            let Some(root) = root else { continue };
+            let relative = windows_names::skill_relative(uri, root, limit)?;
+            self.bytes.charge(
+                size_of::<(usize, Vec<String>)>()
+                    + relative.capacity() * size_of::<String>()
+                    + relative.iter().map(String::capacity).sum::<usize>(),
+            )?;
+            skills.entry(root).or_default().push((relative, id));
+        }
+        let mut ids = Vec::new();
+        for (root, mut members) in skills {
+            members.sort_unstable();
+            let tail = windows_names::skill_tail(&members, 0, &|id| {
+                !matches!(entries[id].kind, Kind::Directory)
+            })?;
+            let prefix = windows_names::skill_root(root, limit.saturating_sub(tail));
+            for (relative, id) in members {
+                let mut alias = prefix.clone();
+                alias.extend(relative);
                 ensure!(self.path_id(alias, id)? == id, "conflicting skill path");
-                self.entries[id].skill_file = true;
+                ids.push(id);
             }
         }
-        Ok(())
+        self.entries = entries;
+        Ok(ids)
     }
 
     pub(crate) fn get(&self, path: &[String]) -> Option<&Entry> {
@@ -475,36 +492,35 @@ pub(crate) fn add_skill_file(
 fn insert_resource(
     paths: &mut Paths,
     uri: &str,
-    mut entry: Entry,
+    entry: Entry,
     show_skill: bool,
     root: Option<&str>,
 ) -> Result<()> {
     let path = paths.resource_path(uri);
-    let skill_path = if show_skill {
-        entry.skill_file = true;
-        Some(match paths.naming {
-            NamingPolicy::Posix => {
-                let mut alias = vec!["skills".into()];
-                if uri.starts_with("skill://") {
-                    alias.extend_from_slice(&path[2..]);
-                } else {
-                    alias.push("~scheme".into());
-                    alias.extend_from_slice(&path[1..]);
-                }
-                alias
-            }
-            NamingPolicy::Windows => windows_names::skill_path(
-                uri,
-                root,
-                windows_names::MAX_PATH - paths.windows_prefix - "/~value".len(),
-            )?,
-        })
+    let alias = if show_skill && paths.naming == NamingPolicy::Posix {
+        let mut alias = vec!["skills".into()];
+        if uri.starts_with("skill://") {
+            alias.extend_from_slice(&path[2..]);
+        } else {
+            alias.push("~scheme".into());
+            alias.extend_from_slice(&path[1..]);
+        }
+        Some(alias)
     } else {
         None
     };
     let id = paths.store(path, entry)?;
-    if let Some(alias) = skill_path {
+    if let Some(alias) = alias {
         ensure!(paths.path_id(alias, id)? == id, "conflicting skill path");
+    }
+    if show_skill
+        && paths.naming == NamingPolicy::Windows
+        && let Some(root) = root.or_else(|| windows_names::legacy_skill_root(uri))
+    {
+        paths
+            .bytes
+            .charge(size_of::<(usize, String)>() + root.len())?;
+        paths.windows_skill_roots.insert(id, root.into());
     }
     Ok(())
 }
@@ -540,12 +556,13 @@ pub(crate) struct Tree {
     nodes: Vec<Node>,
     bytes: CatalogBudget,
     naming: NamingPolicy,
+    windows_skill_files: BTreeSet<u64>,
 }
 
 impl Tree {
     /// Assign stable inode numbers for a mounted catalog, relocating prefix files to ~value.
     pub(crate) fn build(mut paths: Paths) -> Result<Self> {
-        paths.mirror_unlisted_windows_skills()?;
+        let skill_files = paths.project_windows_skills()?;
         let mut tree = Self::empty(paths.bytes, paths.naming)?;
         let mut entries = paths.entries;
         // A nonzero ino means the record moved into the tree on its first path.
@@ -595,6 +612,11 @@ impl Tree {
         for node in &mut tree.nodes {
             node.sort_children();
         }
+        if !skill_files.is_empty() {
+            tree.bytes.charge(skill_files.len() * size_of::<u64>())?;
+            tree.windows_skill_files
+                .extend(skill_files.into_iter().map(|id| inodes[id]));
+        }
         Ok(tree)
     }
 
@@ -637,6 +659,12 @@ impl Tree {
             tree.nodes[0].nlink += 1;
             labels.push(label);
             roots.push(root);
+            tree.windows_skill_files.extend(
+                source
+                    .windows_skill_files
+                    .into_iter()
+                    .map(|ino| ino + offset),
+            );
             tree.nodes.extend(
                 source
                     .nodes
@@ -728,6 +756,7 @@ impl Tree {
             }],
             bytes,
             naming,
+            windows_skill_files: BTreeSet::new(),
         })
     }
 
@@ -831,22 +860,46 @@ impl Tree {
         Ok(ino)
     }
 
-    fn min_tail(&self, tails: &mut [usize], ino: u64) -> usize {
-        let node = self.node(ino).unwrap();
-        let tail = node
-            .children
-            .iter()
-            .map(|(name, child)| {
-                let tool = matches!(self.node(*child).unwrap().entry.kind, Kind::Tool(_));
-                1 + windows_names::min_units(name, tool) + self.min_tail(tails, *child)
-            })
-            .max()
-            .unwrap_or(0);
-        tails[(ino - ROOT) as usize] = tail;
-        tail
+    fn windows_namespace<'a>(namespace: Option<&'a str>, name: &str) -> Option<&'a str> {
+        namespace.or_else(|| NAMESPACES.into_iter().find(|fixed| *fixed == name))
     }
 
-    fn publish_windows(&mut self, ino: u64, prefix: usize, tails: &[usize]) -> Result<()> {
+    fn min_tail(&self, tails: &mut [usize], ino: u64, namespace: Option<&str>) -> Result<usize> {
+        let mut children: Vec<_> = self.node(ino).unwrap().children.iter().collect();
+        let in_skills = namespace == Some("skills");
+        children.sort_by_key(|(name, _)| !windows_names::manifest_priority(name, in_skills));
+        let originals = children
+            .iter()
+            .map(|(name, _)| name.to_ascii_lowercase())
+            .collect();
+        let mut occupied = BTreeSet::new();
+        let mut tail = 0;
+        for (original, child) in children {
+            let tool = matches!(self.node(*child).unwrap().entry.kind, Kind::Tool(_));
+            let name = windows_names::unique(
+                original,
+                original.clone(),
+                windows_names::MAX_COMPONENT,
+                tool,
+                &mut occupied,
+                &originals,
+            )?;
+            tail = tail.max(
+                1 + windows_names::min_units(&name, tool)
+                    + self.min_tail(tails, *child, Self::windows_namespace(namespace, original))?,
+            );
+        }
+        tails[(ino - ROOT) as usize] = tail;
+        Ok(tail)
+    }
+
+    fn publish_windows(
+        &mut self,
+        ino: u64,
+        prefix: usize,
+        tails: &[usize],
+        namespace: Option<&str>,
+    ) -> Result<()> {
         let index = (ino - ROOT) as usize;
         let mut children = std::mem::take(&mut self.nodes[index].children);
         let originals = children
@@ -854,7 +907,13 @@ impl Tree {
             .map(|(name, _)| name.to_ascii_lowercase())
             .collect();
         let mut occupied = BTreeSet::new();
-        children.sort_unstable_by(|(name, a), (other, b)| name.cmp(other).then(a.cmp(b)));
+        let in_skills = namespace == Some("skills");
+        children.sort_unstable_by(|(name, a), (other, b)| {
+            windows_names::manifest_priority(other, in_skills)
+                .cmp(&windows_names::manifest_priority(name, in_skills))
+                .then(name.cmp(other))
+                .then(a.cmp(b))
+        });
         for (original, child) in &mut children {
             let child_index = (*child - ROOT) as usize;
             let with_slash = prefix + usize::from(ino != ROOT);
@@ -883,7 +942,12 @@ impl Tree {
                 }
             }
             if self.nodes[child_index].is_directory() {
-                self.publish_windows(*child, with_slash + windows_names::units(&name), tails)?;
+                self.publish_windows(
+                    *child,
+                    with_slash + windows_names::units(&name),
+                    tails,
+                    Self::windows_namespace(namespace, original),
+                )?;
             }
             *original = name;
         }
@@ -901,8 +965,8 @@ impl Tree {
         };
         self.bytes.charge(self.nodes.len() * size_of::<usize>())?;
         let mut tails = vec![0; self.nodes.len()];
-        self.min_tail(&mut tails, ROOT);
-        self.publish_windows(ROOT, 0, &tails)?;
+        self.min_tail(&mut tails, ROOT, None)?;
+        self.publish_windows(ROOT, 0, &tails, None)?;
         let server_roots: Vec<_> = self.nodes[0]
             .children
             .iter()
@@ -935,6 +999,10 @@ impl Tree {
         self.nodes.get(usize::try_from(ino.checked_sub(1)?).ok()?)
     }
 
+    pub(crate) fn is_windows_skill_file(&self, ino: u64) -> bool {
+        self.windows_skill_files.contains(&ino)
+    }
+
     pub(crate) fn add_search(&mut self, executable: &Path) -> Result<()> {
         let script = crate::search::script(executable, self, &self.bytes)?;
         self.bytes.charge(b"text/x-shellscript".len())?;
@@ -963,6 +1031,23 @@ impl Default for Paths {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn posix_catalog_keeps_the_upstream_entry_and_node_cost() {
+        assert_eq!(size_of::<Entry>(), 96);
+        assert_eq!(size_of::<Node>(), 144);
+        let mut paths = Paths::default();
+        let description = "x".repeat(1604);
+        for i in 0..10_000 {
+            let name = format!("{i:05}");
+            let uri = format!("test://catalog/{name}");
+            let desc = json!({"description":description, "name":name});
+            add_resource(&mut paths, &uri, Entry::resource(&uri, &desc)).unwrap();
+        }
+        let mut tree = Tree::build(paths).unwrap();
+        tree.add_search(Path::new("mcpfs")).unwrap();
+    }
 
     #[test]
     fn paths_are_unique_and_confined() {

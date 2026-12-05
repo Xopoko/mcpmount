@@ -16,6 +16,7 @@ fn wait_times_out_and_only_waits_with_a_slot_then_close_signals_cancellation() {
     let exchange = Arc::new(Exchange::new());
     let budget = ByteBudget::with_byte_limit(4096);
     let slot = Semaphore::new(1);
+    let parse_slots = Arc::new(Semaphore::new(1));
     let (observed, cancelled) = oneshot::channel();
     exchange
         .state
@@ -25,15 +26,22 @@ fn wait_times_out_and_only_waits_with_a_slot_then_close_signals_cancellation() {
         .append(&frame(b"{}"), &budget)
         .unwrap();
     assert_eq!(
-        exchange.start(runtime.handle(), &budget, |_, cancel| async move {
-            cancel.await.unwrap();
-            observed.send(()).unwrap();
-            Ok(failure("closed".into()))
-        }),
+        exchange.start(
+            runtime.handle(),
+            &budget,
+            parse_slots.clone(),
+            |_, cancel| async move {
+                cancel.await.unwrap();
+                observed.send(()).unwrap();
+                Ok(failure("closed".into()))
+            }
+        ),
         Ok(0)
     );
     assert_eq!(
-        exchange.start(runtime.handle(), &budget, |_, _| async { unreachable!() }),
+        exchange.start(runtime.handle(), &budget, parse_slots, |_, _| async {
+            unreachable!()
+        }),
         Err(ProtocolError::AlreadyRun.into())
     );
 
@@ -60,9 +68,10 @@ fn wait_times_out_and_only_waits_with_a_slot_then_close_signals_cancellation() {
 }
 
 #[test]
-fn wait_wakes_for_completed_result_and_invalid_input_does_not_dispatch() {
+fn wait_wakes_for_completed_result() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let slot = Semaphore::new(1);
+    let parse_slots = Arc::new(Semaphore::new(1));
     let budget = ByteBudget::with_byte_limit(4096);
     let exchange = Arc::new(Exchange::new());
     exchange
@@ -73,13 +82,18 @@ fn wait_wakes_for_completed_result_and_invalid_input_does_not_dispatch() {
         .append(&frame(b"{}"), &budget)
         .unwrap();
     assert_eq!(
-        exchange.start(runtime.handle(), &budget, |args, _| async move {
-            assert!(args.is_empty());
-            Ok(ToolOutput {
-                bytes: b"true".to_vec(),
-                status: ToolStatus::Json,
-            })
-        }),
+        exchange.start(
+            runtime.handle(),
+            &budget,
+            parse_slots,
+            |args, _| async move {
+                assert!(args.is_empty());
+                Ok(ToolOutput {
+                    bytes: b"true".to_vec(),
+                    status: ToolStatus::Json,
+                })
+            }
+        ),
         Ok(0)
     );
     assert_eq!(exchange.wait(MAX_WAIT_MS, &slot), Ok(RUN_SUCCEEDED));
@@ -87,9 +101,21 @@ fn wait_wakes_for_completed_result_and_invalid_input_does_not_dispatch() {
         payload(&exchange.state.lock().unwrap().call.next().unwrap()).unwrap(),
         b"true"
     );
+}
 
-    let invalid = Arc::new(Exchange::new());
-    invalid
+#[test]
+fn run_defers_parsing_and_invalid_input_keeps_its_diagnostic_at_the_budget_limit() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let exchange = Arc::new(Exchange::new());
+    let budget = ByteBudget::with_byte_limit(2);
+    let parse_slots = Arc::new(Semaphore::new(1));
+    let held = parse_slots.try_acquire().unwrap();
+    let wait = Semaphore::new(1);
+    assert_eq!(
+        exchange.wait(MAX_WAIT_MS, &wait),
+        Err(ProtocolError::NotReady.into())
+    );
+    exchange
         .state
         .lock()
         .unwrap()
@@ -97,15 +123,23 @@ fn wait_wakes_for_completed_result_and_invalid_input_does_not_dispatch() {
         .append(&frame(b"[]"), &budget)
         .unwrap();
     assert_eq!(
-        invalid.start(runtime.handle(), &budget, |_, _| async { unreachable!() }),
-        Ok(RUN_FAILED)
+        exchange.start(
+            runtime.handle(),
+            &budget,
+            parse_slots.clone(),
+            |_, _| async { unreachable!() }
+        ),
+        Ok(0)
     );
-    assert_eq!(invalid.wait(0, &slot), Ok(RUN_FAILED));
-    let bytes = invalid.state.lock().unwrap().call.next().unwrap();
-    assert!(
-        serde_json::from_slice::<Value>(payload(&bytes).unwrap()).unwrap()["error"]["message"]
-            .is_string()
-    );
+    assert_eq!(exchange.wait(0, &wait), Ok(0));
+    drop(held);
+    assert_eq!(exchange.wait(MAX_WAIT_MS, &wait), Ok(RUN_FAILED));
+    let mut buffer = [0; FRAME];
+    assert_eq!(exchange.next(&mut buffer), Ok(FRAME));
+    let error = serde_json::from_slice::<Value>(payload(&buffer).unwrap()).unwrap();
+    assert_eq!(error["error"]["message"], "expected a JSON object");
+    assert_eq!(exchange.next(&mut buffer), Ok(FRAME));
+    assert!(payload(&buffer).unwrap().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -153,6 +187,7 @@ async fn mounted_descriptor_and_invocation_use_the_same_open_context() {
         Handle::current(),
         ByteBudget::with_byte_limit(1024 * 1024),
         Arc::new(Semaphore::new(1)),
+        Arc::new(Semaphore::new(1)),
     )
     .unwrap();
     let mut buffer = [0; FRAME];
@@ -193,8 +228,12 @@ async fn mounted_descriptor_and_invocation_use_the_same_open_context() {
         control.control(NEXT, b"", &mut buffer),
         Err(ProtocolError::NotReady.into())
     );
-    assert_eq!(control.control(APPEND, &frame(b"{}"), &mut []), Ok(0));
     let mut result = [0; 4];
+    assert_eq!(
+        control.control(WAIT, &MAX_WAIT_MS.to_le_bytes(), &mut result),
+        Err(ProtocolError::NotReady.into())
+    );
+    assert_eq!(control.control(APPEND, &frame(b"{}"), &mut []), Ok(0));
     assert_eq!(control.control(RUN, b"", &mut result), Ok(4));
     assert_eq!(status(result), 0);
     for _ in 0..8 {

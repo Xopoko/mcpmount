@@ -23,6 +23,9 @@ pub const NEXT: u32 = control_code(0x874);
 /// Maximum time a control callback may wait for a running MCP request.
 pub const MAX_WAIT_MS: u32 = 250;
 
+// Shared by every invalid call, including when all buffered bytes are reserved.
+const INVALID_ARGUMENTS: &[u8] = br#"{"error":{"message":"expected a JSON object"}}"#;
+
 /// Transport errors for the adapter to translate into filesystem status codes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ControlError {
@@ -41,6 +44,7 @@ impl From<ProtocolError> for ControlError {
 struct State {
     call: Call,
     result: Option<Result<i32, ProtocolError>>,
+    invalid_input: bool,
     cancel: Option<oneshot::Sender<()>>,
     closed: bool,
 }
@@ -56,6 +60,7 @@ impl Exchange {
             state: Mutex::new(State {
                 call: Call::Input(BufferedInput::default()),
                 result: None,
+                invalid_input: false,
                 cancel: None,
                 closed: false,
             }),
@@ -63,13 +68,17 @@ impl Exchange {
         }
     }
 
-    fn finish(&self, state: &mut State, result: ToolOutput, budget: &ByteBudget) {
-        state.result = Some(
+    fn finish(&self, state: &mut State, result: Option<ToolOutput>, budget: &ByteBudget) {
+        state.result = Some(if let Some(result) = result {
             state
                 .call
                 .finish(result.bytes, budget)
-                .map(|()| status_code(result.status)),
-        );
+                .map(|()| status_code(result.status))
+        } else {
+            state.call = Call::Done;
+            state.invalid_input = true;
+            Ok(crate::RUN_FAILED)
+        });
         state.cancel = None;
         self.complete.notify_all();
     }
@@ -78,41 +87,45 @@ impl Exchange {
         self: &Arc<Self>,
         runtime: &Handle,
         budget: &ByteBudget,
-        invoke: impl FnOnce(Map<String, Value>, oneshot::Receiver<()>) -> F,
+        parse_slots: Arc<Semaphore>,
+        invoke: impl FnOnce(Map<String, Value>, oneshot::Receiver<()>) -> F + Send + 'static,
     ) -> Result<i32, ControlError> {
         let mut state = self.state.lock().unwrap();
         if state.closed {
             return Err(ControlError::Closed);
         }
         let input = state.call.begin()?;
-        drop(state);
-        let parsed = serde_json::from_slice(input.as_slice());
-        drop(input);
-        let mut state = self.state.lock().unwrap();
-        if state.closed {
-            return Err(ControlError::Closed);
-        }
-        let arguments = match parsed {
-            Ok(arguments) => arguments,
-            Err(error) => {
-                self.finish(
-                    &mut state,
-                    failure(format!("expected a JSON object: {error}")),
-                    budget,
-                );
-                return Ok(state.result.unwrap()?);
-            }
-        };
-
         let exchange = Arc::downgrade(self);
         let budget = budget.clone();
-        let (cancel, cancelled) = oneshot::channel();
+        let (cancel, mut cancelled) = oneshot::channel();
         state.cancel = Some(cancel);
-        let reply = invoke(arguments, cancelled);
+        drop(state);
         runtime.spawn(async move {
-            let result = reply
+            let parse = async {
+                let slot = parse_slots
+                    .acquire_owned()
+                    .await
+                    .expect("parse slots stay open");
+                tokio::task::spawn_blocking(move || {
+                    let _slot = slot;
+                    serde_json::from_slice(input.as_slice())
+                })
                 .await
-                .unwrap_or_else(|error| failure(format!("filesystem error: {error:?}")));
+            };
+            let parsed = tokio::select! {
+                biased;
+                _ = &mut cancelled => return,
+                parsed = parse => parsed,
+            };
+            let result = match parsed {
+                Ok(Ok(arguments)) => Some(
+                    invoke(arguments, cancelled)
+                        .await
+                        .unwrap_or_else(|error| failure(format!("filesystem error: {error:?}"))),
+                ),
+                Ok(Err(_)) => None,
+                Err(error) => Some(failure(format!("parsing tool arguments: {error}"))),
+            };
             if let Some(exchange) = exchange.upgrade() {
                 let mut state = exchange.state.lock().unwrap();
                 if !state.closed {
@@ -127,6 +140,9 @@ impl Exchange {
         let mut state = self.state.lock().unwrap();
         if state.closed {
             return Err(ControlError::Closed);
+        }
+        if matches!(state.call, Call::Input(_)) {
+            return Err(ProtocolError::NotReady.into());
         }
         if state.result.is_none()
             && matches!(state.call, Call::Running)
@@ -145,6 +161,22 @@ impl Exchange {
             return Err(ControlError::Closed);
         }
         Ok(state.result.unwrap_or(Ok(0))?)
+    }
+
+    fn next(&self, output: &mut [u8]) -> Result<usize, ControlError> {
+        let mut state = self.state.lock().unwrap();
+        if state.closed {
+            return Err(ControlError::Closed);
+        }
+        if let Some(Err(error)) = state.result {
+            return Err(error.into());
+        }
+        if std::mem::take(&mut state.invalid_input) {
+            output.copy_from_slice(&frame(INVALID_ARGUMENTS));
+        } else {
+            output.copy_from_slice(&state.call.next()?);
+        }
+        Ok(FRAME)
     }
 
     fn close(&self) {
@@ -177,6 +209,7 @@ pub struct OpenControl {
     tool: bool,
     budget: ByteBudget,
     wait_slots: Arc<Semaphore>,
+    parse_slots: Arc<Semaphore>,
     exchange: Arc<Exchange>,
 }
 
@@ -184,7 +217,7 @@ impl OpenControl {
     /// Bind an already-open tool or search inode to its immutable descriptor and fresh state.
     ///
     /// The runtime must keep running while the filesystem serves opens. Share the byte budget
-    /// and wait-slot semaphore among all controls on a mount.
+    /// and both semaphores among all controls on a mount.
     pub fn new(
         vfs: Arc<Vfs>,
         ino: u64,
@@ -192,6 +225,7 @@ impl OpenControl {
         runtime: Handle,
         budget: ByteBudget,
         wait_slots: Arc<Semaphore>,
+        parse_slots: Arc<Semaphore>,
     ) -> Result<Self, FsError> {
         let descriptor = vfs.open_descriptor(ino, fh)?;
         let tool = vfs.inode_kind(ino)? == mcpfs_vfs::InodeKind::Tool;
@@ -204,6 +238,7 @@ impl OpenControl {
             tool,
             budget,
             wait_slots,
+            parse_slots,
             exchange: Arc::new(Exchange::new()),
         })
     }
@@ -243,7 +278,8 @@ impl OpenControl {
                 let result = self.exchange.start(
                     &self.runtime,
                     &self.budget,
-                    |arguments, cancelled| async move {
+                    self.parse_slots.clone(),
+                    move |arguments, cancelled| async move {
                         vfs.invoke_cancellable(ino, fh, arguments, cancelled).await
                     },
                 )?;
@@ -256,17 +292,7 @@ impl OpenControl {
                 output.copy_from_slice(&result.to_le_bytes());
                 Ok(4)
             }
-            NEXT if input.is_empty() && output.len() == FRAME => {
-                let mut state = self.exchange.state.lock().unwrap();
-                if state.closed {
-                    return Err(ControlError::Closed);
-                }
-                if let Some(Err(error)) = state.result {
-                    return Err(error.into());
-                }
-                output.copy_from_slice(&state.call.next()?);
-                Ok(FRAME)
-            }
+            NEXT if input.is_empty() && output.len() == FRAME => self.exchange.next(output),
             DESCRIBE | APPEND | RUN | WAIT | NEXT => Err(ControlError::InvalidBuffer),
             _ => Err(ControlError::Unsupported),
         }

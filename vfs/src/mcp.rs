@@ -41,6 +41,7 @@ const SKILLS: &str = "io.modelcontextprotocol/skills";
 const WATCH_DEBOUNCE: Duration = Duration::from_millis(250);
 const WATCH_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_MIME_XATTR_BYTES: usize = 64 * 1024;
+const CANCEL_TIMEOUT: Duration = Duration::from_secs(2);
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(120);
 pub(crate) type Client = Peer<RoleClient>;
 pub(crate) type Session = RunningService<RoleClient, Cache>;
@@ -236,6 +237,7 @@ async fn watch_legacy(client: Client, cache: Cache, mut reads: ReadInterests) {
                 &client,
                 ClientRequest::UnsubscribeRequest(unsubscribe),
                 WATCH_TIMEOUT,
+                None,
             )
             .await;
             cache.invalidate(&uri);
@@ -255,6 +257,7 @@ async fn watch_legacy(client: Client, cache: Cache, mut reads: ReadInterests) {
                 &client,
                 ClientRequest::SubscribeRequest(subscribe),
                 WATCH_TIMEOUT,
+                None,
             )
             .await
             {
@@ -294,14 +297,15 @@ pub(crate) async fn connect(
             .split_first()
             .context("stdio:// requires -- PROGRAM [ARGS...]")?;
         #[cfg(windows)]
-        let exe = crate::stdio::windows::resolve(exe, token_envs)?;
-        let mut cmd = tokio::process::Command::new(exe);
-        #[cfg(windows)]
-        cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+        let mut cmd = crate::stdio::windows::command(exe, args, token_envs)?;
+        #[cfg(not(windows))]
+        let mut cmd = {
+            let mut cmd = tokio::process::Command::new(exe);
+            cmd.args(args);
+            cmd
+        };
         // A sibling's startup failure can drop the handshake future.
-        cmd.args(args)
-            .env_remove("MCPFS_BEARER_TOKEN")
-            .kill_on_drop(true);
+        cmd.env_remove("MCPFS_BEARER_TOKEN").kill_on_drop(true);
         for name in token_envs {
             cmd.env_remove(name);
         }
@@ -714,13 +718,43 @@ async fn request(
     client: &Client,
     request: ClientRequest,
     deadline: Duration,
+    cancelled: Option<oneshot::Receiver<()>>,
 ) -> Result<ServerResult, ServiceError> {
-    // Let rmcp cancel timed-out requests so their HTTP POST slots can be reused.
-    client
-        .send_request_with_option(request, PeerRequestOptions::with_timeout(deadline))
-        .await?
-        .await_response()
-        .await
+    let closed = async {
+        match cancelled {
+            Some(cancelled) => {
+                let _ = cancelled.await;
+            }
+            None => std::future::pending().await,
+        }
+    };
+    let mut handle = None;
+    let reply = async {
+        let handle = handle.insert(
+            client
+                .send_request_with_option(request, PeerRequestOptions::no_options())
+                .await?,
+        );
+        (&mut handle.rx)
+            .await
+            .map_err(|_| ServiceError::TransportClosed)?
+    };
+    let (reason, error) = tokio::select! {
+        biased;
+        _ = closed => ("tool handle closed", ServiceError::Cancelled { reason: Some("tool handle closed".into()) }),
+        result = timeout(deadline, reply) => match result {
+            Ok(result) => return result,
+            Err(_) => ("request timeout", ServiceError::Timeout { timeout: deadline }),
+        },
+    };
+    if let Some(handle) = handle {
+        // A stopped reader can hold the transport's write lock indefinitely.
+        // Keep best-effort cancellation off the caller's deadline.
+        tokio::spawn(async move {
+            let _ = timeout(CANCEL_TIMEOUT, handle.cancel(Some(reason.into()))).await;
+        });
+    }
+    Err(error)
 }
 
 /// Return original bytes for a single resource, or lossless JSON for a multipart reply.
@@ -736,7 +770,7 @@ pub(crate) async fn read(
         ReadResourceRequestParams::new(resource.uri.as_str()),
     ));
     let ServerResult::ReadResourceResult(result) =
-        request(client, message, request_timeout).await?
+        request(client, message, request_timeout, None).await?
     else {
         bail!("expected a resources/read result")
     };
@@ -804,39 +838,11 @@ pub(crate) async fn call(
     name: &str,
     args: Map<String, Value>,
     request_timeout: Duration,
-    cancelled: Option<tokio::sync::oneshot::Receiver<()>>,
+    cancelled: Option<oneshot::Receiver<()>>,
 ) -> Result<ToolOutput> {
     let params = CallToolRequestParams::new(name.to_owned()).with_arguments(args);
     let message = ClientRequest::CallToolRequest(CallToolRequest::new(params));
-    let reply = if let Some(mut cancelled) = cancelled {
-        let mut handle = tokio::select! {
-            biased;
-            _ = &mut cancelled => bail!("tool handle closed"),
-            result = client.send_request_with_option(message, PeerRequestOptions::with_timeout(request_timeout)) => result?,
-        };
-        let response = tokio::select! {
-            biased;
-            _ = cancelled => None,
-            result = timeout(request_timeout, &mut handle.rx) => Some(result),
-        };
-        match response {
-            None => {
-                let reason = "tool handle closed";
-                let _ = handle.cancel(Some(reason.into())).await;
-                bail!(reason);
-            }
-            Some(Ok(response)) => response.map_err(|_| ServiceError::TransportClosed)??,
-            Some(Err(_)) => {
-                let _ = handle.cancel(Some("request timeout".into())).await;
-                return Err(ServiceError::Timeout {
-                    timeout: request_timeout,
-                }
-                .into());
-            }
-        }
-    } else {
-        request(client, message, request_timeout).await?
-    };
+    let reply = request(client, message, request_timeout, cancelled).await?;
     let ServerResult::CallToolResult(result) = reply else {
         return Err(ServiceError::UnexpectedResponse.into());
     };
@@ -1109,7 +1115,10 @@ mod tests {
         })
         .await
         .unwrap();
-        assert_eq!(result.err().unwrap().to_string(), "tool handle closed");
+        assert!(matches!(
+            result.err().unwrap().downcast_ref::<ServiceError>(),
+            Some(ServiceError::Cancelled { reason }) if reason.as_deref() == Some("tool handle closed")
+        ));
         timeout(Duration::from_secs(3), async {
             loop {
                 if std::fs::read_to_string(&log)
@@ -1125,6 +1134,39 @@ mod tests {
         .await
         .unwrap();
         service.cancel().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tool_deadline_survives_a_blocked_stdio_write() {
+        let mut command = server_command("--modern");
+        command.push("--stop-reading".into());
+        let service = connect("stdio://", &command, None, &[]).await.unwrap();
+        service
+            .peer()
+            .send_request(ClientRequest::ListToolsRequest(ListToolsRequest::default()))
+            .await
+            .unwrap();
+        let deadline = Duration::from_millis(250);
+        for cancellable in [false, true] {
+            let (sender, live) = oneshot::channel();
+            let cancelled = cancellable.then_some(live);
+            let args = Map::from_iter([("data".into(), Value::String("x".repeat(1024 * 1024)))]);
+            let result = timeout(
+                Duration::from_secs(2),
+                call(service.peer(), "do_stuff", args, deadline, cancelled),
+            )
+            .await
+            .expect("tool call must return even if the stdio peer stopped reading");
+            assert!(matches!(
+                result.err().unwrap().downcast_ref::<ServiceError>(),
+                Some(ServiceError::Timeout { timeout }) if *timeout == deadline
+            ));
+            drop(sender);
+        }
+        timeout(Duration::from_secs(6), service.cancel())
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[test]

@@ -432,6 +432,9 @@ def serve_stdio():
             threading.Thread(target=send_held, args=(reply,), daemon=True).start()
         else:
             send(reply)
+        if method == "tools/list" and "--stop-reading" in sys.argv:
+            while True:
+                time.sleep(20)
 
 
 if __name__ == "__main__":

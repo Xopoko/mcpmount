@@ -32,6 +32,7 @@ use crate::mount::Shutdown;
 pub const DISPATCHER_THREADS: u32 = 16;
 const RESOURCE_SLOTS: usize = 6;
 const WAIT_SLOTS: usize = 6;
+const PARSE_SLOTS: usize = 4;
 const _: () = assert!(RESOURCE_SLOTS + WAIT_SLOTS < DISPATCHER_THREADS as usize);
 const CONTROL_BYTES: usize = 64 * 1024 * 1024;
 const SECTOR_SIZE: u16 = 512;
@@ -77,6 +78,7 @@ pub struct Mount {
     security: Vec<u8>,
     open_slots: Semaphore,
     wait_slots: Arc<Semaphore>,
+    parse_slots: Arc<Semaphore>,
     budget: ByteBudget,
     closing: watch::Receiver<bool>,
     shutdown: &'static Shutdown,
@@ -97,6 +99,7 @@ impl Mount {
             security,
             open_slots: Semaphore::new(RESOURCE_SLOTS),
             wait_slots: Arc::new(Semaphore::new(WAIT_SLOTS)),
+            parse_slots: Arc::new(Semaphore::new(PARSE_SLOTS)),
             budget: ByteBudget::with_byte_limit(CONTROL_BYTES),
             closing,
             shutdown,
@@ -263,6 +266,7 @@ impl FileSystemContext for Mount {
                     self.runtime.clone(),
                     self.budget.clone(),
                     self.wait_slots.clone(),
+                    self.parse_slots.clone(),
                 )
                 .map_err(fs_error);
                 let control = match control {

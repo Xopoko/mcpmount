@@ -151,15 +151,8 @@ pub(super) fn run(args: &[OsString]) -> anyhow::Result<std::process::ExitCode> {
     let client = Client::open(&std::env::current_exe()?)?;
     let descriptor =
         serde_json::from_slice(&client.describe()?).context("invalid mounted tool descriptor")?;
-    let stdout = io::stdout();
-    if native_console(stdout.as_raw_handle()) {
-        use windows_sys::Win32::System::Console::SetConsoleOutputCP;
-        // SAFETY: this changes only the output encoding of this process's console.
-        if unsafe { SetConsoleOutputCP(65001) } == 0 {
-            return Err(io::Error::last_os_error()).context("setting console output to UTF-8");
-        }
-    }
-    let mut out = stdout.lock();
+    // Rust stdout uses WriteConsoleW for a console and byte writes for redirected output.
+    let mut out = io::stdout().lock();
     let success = match descriptor {
         Descriptor::Search {
             version: 1, index, ..

@@ -50,7 +50,7 @@ impl RunningMount {
         let child = launch
             .arg("stdio://")
             .arg(root)
-            .args(["--", "py", "-3.11"])
+            .args(["--", "py", "-3.11", "-X", "utf8"])
             .arg(fixture)
             .arg("--request-log")
             .arg(work.join("requests.log"))
@@ -204,6 +204,31 @@ fn check_shells(root: &Path) -> Result<()> {
     Ok(())
 }
 
+fn check_console_output(root: &Path, work: &Path) -> Result<()> {
+    let receipt = work.join("console-cp.txt");
+    let script = r#"
+        $ErrorActionPreference = 'Stop'
+        $consoleCommand = '/d /s /c "chcp 866 >nul && "%MCPFS_TEST_ROOT%tools\do_stuff.exe" --help && chcp >"%MCPFS_TEST_CONSOLE_FILE%""'
+        $consoleProcess = Start-Process -FilePath "$env:SystemRoot\System32\cmd.exe" -ArgumentList $consoleCommand -WindowStyle Hidden -Wait -PassThru
+        exit $consoleProcess.ExitCode
+    "#;
+    let output = command("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .env("MCPFS_TEST_ROOT", root)
+        .env("MCPFS_TEST_CONSOLE_FILE", &receipt)
+        .output()?;
+    stdout(&output)?;
+    let bytes = fs::read(receipt)?;
+    let code_page = String::from_utf8_lossy(&bytes);
+    assert!(code_page.trim_end().ends_with("866"), "{code_page}");
+
+    let output = command(root.join("tools/lookup.exe"))
+        .args(["--value", "Żółć 雪 🧊"])
+        .output()?;
+    assert_eq!(stdout(&output)?, "{\"value\":\"Żółć 雪 🧊\"}\n");
+    Ok(())
+}
+
 fn check_files(root: &Path, work: &Path) -> Result<()> {
     assert_eq!(list(root)?, ["resources", "search.exe", "skills", "tools"]);
     assert_eq!(
@@ -321,6 +346,9 @@ fn mounted_filesystem() -> Result<()> {
             .with_context(|| format!("checking files at {}", root.display()))?;
         check_timeout(root, session.path(), timeout.is_some())?;
         check_shells(root).with_context(|| format!("checking shells at {}", root.display()))?;
+        if root == &drive {
+            check_console_output(root, session.path())?;
+        }
         mount.stop()?;
         ensure!(!root.exists(), "{} is still mounted", root.display());
     }

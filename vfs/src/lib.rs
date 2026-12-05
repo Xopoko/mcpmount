@@ -547,7 +547,7 @@ impl Vfs {
             Kind::Directory => InodeKind::Directory,
             Kind::Tool(_) => InodeKind::Tool,
             Kind::Search(_) => InodeKind::Search,
-            Kind::Resource(_) if entry.skill_file => InodeKind::SkillFile,
+            Kind::Resource(_) if self.tree.is_windows_skill_file(ino) => InodeKind::SkillFile,
             Kind::Resource(_) => InodeKind::Resource,
         })
     }

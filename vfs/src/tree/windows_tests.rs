@@ -197,5 +197,131 @@ fn long_skill_root_is_shortened_once_for_all_members() {
         1
     );
     let image = at(&tree, &format!("{parent}/images/figure.png"));
-    assert!(tree.node(image).unwrap().entry.skill_file);
+    assert!(tree.is_windows_skill_file(image));
+}
+
+#[test]
+fn canonical_manifest_wins_over_a_case_only_sibling() {
+    let form = ToolForm::Executable(Arc::from(&b"MZ"[..]));
+    let mut paths = paths(&[], &form).pop().unwrap();
+    for uri in ["skill://demo/SKILL.MD", "skill://demo/SKILL.md"] {
+        add_resource(&mut paths, uri, Entry::resource(uri, &Value::Null)).unwrap();
+    }
+    let mut tree = Tree::build(paths).unwrap();
+    tree.finish(&form).unwrap();
+    let path = "skills/demo/SKILL.md";
+    assert_eq!(
+        tree.node(at(&tree, path)).unwrap().entry.attrs[URI],
+        b"skill://demo/SKILL.md"
+    );
+    let companion = at(&tree, "skills/demo/%53%4B%49%4C%4C.%4D%44");
+    assert_eq!(
+        tree.node(companion).unwrap().entry.attrs[URI],
+        b"skill://demo/SKILL.MD"
+    );
+    let Descriptor::Search { index, .. } = descriptor(&tree, "search.exe") else {
+        panic!("expected search")
+    };
+    assert_eq!(
+        index
+            .iter()
+            .find(|row| row.namespace == "skills")
+            .unwrap()
+            .path,
+        path
+    );
+}
+
+#[test]
+fn skill_root_accounts_for_the_longest_member() {
+    let form = ToolForm::Executable(Arc::from(&b"MZ"[..]));
+    let mut paths = paths(&[], &form).pop().unwrap();
+    let root = format!("skill://{}", "r".repeat(145));
+    let member = "a".repeat(50);
+    for name in [&member, "SKILL.md"] {
+        let uri = format!("{root}/{name}");
+        add_resource(&mut paths, &uri, Entry::resource(&uri, &Value::Null)).unwrap();
+    }
+    let mut tree = Tree::build(paths).unwrap();
+    tree.finish(&form).unwrap();
+    let skills = at(&tree, "skills");
+    let [(published, _)] = tree.node(skills).unwrap().children.as_slice() else {
+        panic!("expected one skill root")
+    };
+    assert!(published.starts_with("~uri-"));
+    at(&tree, &format!("skills/{published}/SKILL.md"));
+    at(&tree, &format!("skills/{published}/{member}"));
+}
+
+#[test]
+fn a_skill_member_can_use_the_full_path_limit_without_a_prefix_file() {
+    let form = ToolForm::Executable(Arc::from(&b"MZ"[..]));
+    let mut paths = paths(&[], &form).pop().unwrap();
+    let root = "r".repeat(28);
+    let member = [
+        "a".repeat(40),
+        "b".repeat(40),
+        "c".repeat(41),
+        "d".repeat(40),
+    ]
+    .join("/");
+    let uri = format!("skill://{root}/{member}");
+    for uri in [&uri, &format!("skill://{root}/SKILL.md")] {
+        add_resource(&mut paths, uri, Entry::resource(uri, &Value::Null)).unwrap();
+    }
+    let mut tree = Tree::build(paths).unwrap();
+    tree.finish(&form).unwrap();
+    let path = format!("skills/{root}/{member}");
+    assert_eq!(windows_names::units(&path), windows_names::MAX_PATH);
+    at(&tree, &path);
+}
+
+#[test]
+fn unrelated_server_prefix_does_not_limit_a_skill() {
+    let form = ToolForm::Executable(Arc::from(&b"MZ"[..]));
+    let long_server = "b".repeat(80);
+    let [mut a, b] = paths(&["a", &long_server], &form).try_into().ok().unwrap();
+    let relative = ["x".repeat(40), "y".repeat(40), "z".repeat(40)].join("/");
+    for name in [&relative, "SKILL.md"] {
+        let uri = format!("skill://org/{name}");
+        add_resource(&mut a, &uri, Entry::resource(&uri, &Value::Null)).unwrap();
+    }
+    let mut tree = Tree::merge(vec![
+        ("a".into(), Tree::build(a).unwrap()),
+        (long_server, Tree::build(b).unwrap()),
+    ])
+    .unwrap();
+    tree.finish(&form).unwrap();
+    assert_eq!(
+        at(&tree, &format!("a/skills/org/{relative}")),
+        at(&tree, &format!("skills/org/{relative}"))
+    );
+}
+
+#[test]
+fn parent_shortening_accounts_for_accumulated_case_escapes() {
+    let form = ToolForm::Executable(Arc::from(&b"MZ"[..]));
+    let mut paths = paths(&[], &form).pop().unwrap();
+    let parent = format!("r://h/{}", "x".repeat(169));
+    for child in ["a/a/a/a/X", "A/Q", "a/A/Q", "a/a/A/Q", "a/a/a/A/Q"] {
+        let uri = format!("{parent}/{child}");
+        add_resource(&mut paths, &uri, Entry::resource(&uri, &Value::Null)).unwrap();
+    }
+    let mut tree = Tree::build(paths).unwrap();
+    tree.finish(&form).unwrap();
+    let Descriptor::Search { index, .. } = descriptor(&tree, "search.exe") else {
+        panic!("expected search")
+    };
+    let path = &index
+        .iter()
+        .find(|row| row.path.ends_with("/%61/%61/%61/%61/X"))
+        .unwrap()
+        .path;
+    assert!(path.starts_with("resources/r/h/~sha256-"));
+    assert!(
+        index
+            .iter()
+            .all(|row| windows_names::units(&row.path) <= windows_names::MAX_PATH)
+    );
+    at(&tree, path);
 }

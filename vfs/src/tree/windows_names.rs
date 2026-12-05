@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use super::NAMESPACES;
 
 pub(super) const MAX_PATH: usize = 200;
-const MAX_COMPONENT: usize = 255;
+pub(super) const MAX_COMPONENT: usize = 255;
 const MAX_SERVER: usize = 80;
 const HASH_LEN: usize = "~sha256-".len() + 64;
 
@@ -252,49 +252,95 @@ pub(super) fn resource_path(uri: &str, limit: usize) -> Vec<String> {
     path
 }
 
-pub(super) fn skill_path(
-    uri: &str,
-    declared_root: Option<&str>,
-    limit: usize,
-) -> Result<Vec<String>> {
-    let legacy = uri.strip_prefix("skill://");
-    let root = declared_root.unwrap_or_else(|| {
-        let source = legacy.unwrap_or(uri);
-        let root_len = source.find('/').unwrap_or(source.len());
-        &uri[..uri.len() - source.len() + root_len]
-    });
+pub(super) fn legacy_skill_root(uri: &str) -> Option<&str> {
+    let legacy = uri.strip_prefix("skill://")?;
+    let len = legacy.find('/').unwrap_or(legacy.len());
+    Some(&uri[.."skill://".len() + len])
+}
+
+pub(super) fn skill_root(root: &str, limit: usize) -> Vec<String> {
+    let legacy = root.starts_with("skill://");
     let mut path = vec!["skills".into()];
-    if legacy.is_none() {
+    if !legacy {
         path.push("~scheme".into());
     }
-    let prefix_limit = limit - path_units(&path) - 1;
-    let relative = uri.strip_prefix(root).unwrap_or("").strip_prefix('/');
-    // Keep an entire skill together: the compact root is chosen independently
-    // of which member is being projected.
-    if let Some(mut parts) = uri_parts(root, prefix_limit.saturating_sub(28)) {
-        if legacy.is_some() {
+    let remaining = limit.saturating_sub(path_units(&path) + 1);
+    let scheme = if legacy { "skill/".len() } else { 0 };
+    if let Some(mut parts) = uri_parts(root, MAX_PATH + scheme) {
+        if legacy {
             parts.remove(0);
         }
-        path.extend(parts);
-    } else {
-        path.push(digest("~uri-", root));
+        if path_units(&parts) <= remaining.max("~uri-".len() + 64) {
+            path.extend(parts);
+            return path;
+        }
     }
+    path.push(digest("~uri-", root));
+    path
+}
+
+pub(super) fn skill_relative(uri: &str, root: &str, limit: usize) -> Result<Vec<String>> {
+    let mut path = Vec::new();
+    let mut length = 0;
+    let relative = uri.strip_prefix(root).unwrap_or("").strip_prefix('/');
     if let Some(relative) = relative {
         let (base, suffix) = relative.split_at(relative.find(['?', '#']).unwrap_or(relative.len()));
         let mut segments = base.split('/').peekable();
         while let Some(segment) = segments.next() {
             let mut part = component(segment, MAX_COMPONENT);
             if segments.peek().is_none() && !suffix.is_empty() {
-                part = format!("{part}~suffix{}", component(suffix, MAX_COMPONENT));
+                part = shorten(
+                    &format!("{part}~suffix{}", component(suffix, MAX_COMPONENT)),
+                    MAX_COMPONENT,
+                    false,
+                );
             }
-            let available = limit.saturating_sub(path_units(&path) + 1);
-            let name = shorten(&part, available, false);
+            length += 1 + min_units(&part, false);
             ensure!(
-                units(&name) <= available,
+                length <= limit,
                 "skill path exceeds Windows path limit: {uri}"
             );
-            path.push(name);
+            path.push(part);
         }
     }
     Ok(path)
+}
+
+pub(super) fn manifest_priority(name: &str, in_skills: bool) -> bool {
+    in_skills && name == "SKILL.md"
+}
+
+/// Count the shortest valid relative paths after resolving sibling case collisions.
+pub(super) fn skill_tail(
+    members: &[(Vec<String>, usize)],
+    depth: usize,
+    is_file: &impl Fn(usize) -> bool,
+) -> Result<usize> {
+    let (here, members) =
+        members.split_at(members.partition_point(|(parts, _)| parts.len() == depth));
+    let mut groups: Vec<_> = members.chunk_by(|a, b| a.0[depth] == b.0[depth]).collect();
+    groups.sort_by_key(|group| !manifest_priority(&group[0].0[depth], true));
+    let originals = groups
+        .iter()
+        .map(|group| group[0].0[depth].to_ascii_lowercase())
+        .collect();
+    let mut occupied = BTreeSet::new();
+    let mut longest = if !members.is_empty() && here.iter().any(|(_, id)| is_file(*id)) {
+        "/~value".len()
+    } else {
+        0
+    };
+    for group in groups {
+        let original = &group[0].0[depth];
+        let name = unique(
+            original,
+            original.clone(),
+            MAX_COMPONENT,
+            false,
+            &mut occupied,
+            &originals,
+        )?;
+        longest = longest.max(1 + min_units(&name, false) + skill_tail(group, depth + 1, is_file)?);
+    }
+    Ok(longest)
 }
