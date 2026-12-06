@@ -14,7 +14,7 @@ use rmcp::transport::common::http_header::{
 };
 use rmcp::transport::streamable_http_client::{
     AuthRequiredError, InsufficientScopeError, StreamableHttpClient, StreamableHttpError,
-    StreamableHttpPostResponse,
+    StreamableHttpPostResponse, StreamableHttpResponseLimits,
 };
 use sse_stream::SseStream;
 
@@ -22,7 +22,7 @@ use crate::catalog_result::{CatalogRequests, RawMessage};
 use crate::credential::TokenCommand;
 
 // Match the SDK's stdio frame and SSE event limits.
-const MAX_BODY: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_BODY: usize = 16 * 1024 * 1024;
 
 type HttpError = StreamableHttpError<reqwest::Error>;
 type PostResponse = StreamableHttpPostResponse;
@@ -131,6 +131,7 @@ impl StreamableHttpClient for BoundedHttpClient {
         headers: HashMap<HeaderName, HeaderValue>,
         max_event_size: usize,
     ) -> Result<BoxedSseResponse, HttpError> {
+        let max_event_size = max_event_size.min(MAX_BODY);
         if self.token_command.is_none() {
             let stream = self
                 .client
@@ -159,6 +160,9 @@ impl StreamableHttpClient for BoundedHttpClient {
         if response.status() == StatusCode::METHOD_NOT_ALLOWED {
             return Err(HttpError::ServerDoesNotSupportSse);
         }
+        if response.status() == StatusCode::NOT_FOUND && session_id.is_some() {
+            return Err(HttpError::SessionExpired);
+        }
         check_auth_challenge(&response)?;
         let response = response.error_for_status()?;
         let content_type = response
@@ -166,7 +170,7 @@ impl StreamableHttpClient for BoundedHttpClient {
             .get(CONTENT_TYPE)
             .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned());
         if !content_type.as_deref().is_some_and(|ty| {
-            ty.starts_with(EVENT_STREAM_MIME_TYPE) || ty.starts_with(JSON_MIME_TYPE)
+            has_media_type(ty, EVENT_STREAM_MIME_TYPE) || has_media_type(ty, JSON_MIME_TYPE)
         }) {
             return Err(HttpError::UnexpectedContentType(content_type));
         }
@@ -221,6 +225,25 @@ impl StreamableHttpClient for BoundedHttpClient {
         headers: HashMap<HeaderName, HeaderValue>,
         max_event_size: usize,
     ) -> Result<PostResponse, HttpError> {
+        let mut limits = StreamableHttpResponseLimits::default();
+        limits.max_sse_event_size = max_event_size;
+        limits.max_json_response_size = MAX_BODY;
+        limits.max_error_response_size = MAX_BODY;
+        self.post_message_with_response_limits(
+            uri, message, session_id, auth_token, headers, limits,
+        )
+        .await
+    }
+
+    async fn post_message_with_response_limits(
+        &self,
+        uri: Arc<str>,
+        message: ClientJsonRpcMessage,
+        session_id: Option<Arc<str>>,
+        auth_token: Option<String>,
+        headers: HashMap<HeaderName, HeaderValue>,
+        limits: StreamableHttpResponseLimits,
+    ) -> Result<PostResponse, HttpError> {
         let mut request = self
             .client
             .post(uri.as_ref())
@@ -258,6 +281,8 @@ impl StreamableHttpClient for BoundedHttpClient {
         let is_json = content_type
             .as_deref()
             .is_some_and(|ty| has_media_type(ty, JSON_MIME_TYPE));
+        let json_limit = limits.max_json_response_size.min(MAX_BODY);
+        let error_limit = limits.max_error_response_size.min(MAX_BODY);
 
         if !status.is_success() {
             // Sessionless discovery can be rejected by a legacy server or by middleware.
@@ -277,17 +302,20 @@ impl StreamableHttpClient for BoundedHttpClient {
                     format!("HTTP {status}").into(),
                 ));
             }
-            let body = bounded_body(response, MAX_BODY).await.map_err(|error| {
-                HttpError::UnexpectedServerResponse(format!("HTTP {status}: {error}").into())
-            })?;
+            let body = bounded_body(response, if is_json { json_limit } else { error_limit })
+                .await
+                .map_err(|error| {
+                    HttpError::UnexpectedServerResponse(format!("HTTP {status}: {error}").into())
+                })?;
             let parsed = self.decode(&body);
+            let diagnostic = || preview(&body[..body.len().min(error_limit)]);
             if let Some(id) = discovery_id {
                 let error = match parsed {
                     Ok(ServerJsonRpcMessage::Error(error)) => error.error,
                     _ => ErrorData::invalid_request(
                         format!(
                             "server/discover rejected with HTTP {status}: {}",
-                            preview(&body)
+                            diagnostic()
                         ),
                         None,
                     ),
@@ -301,12 +329,12 @@ impl StreamableHttpClient for BoundedHttpClient {
                 return Ok(PostResponse::Json(error, response_session));
             }
             return Err(HttpError::UnexpectedServerResponse(
-                format!("HTTP {status}: {}", preview(&body)).into(),
+                format!("HTTP {status}: {}", diagnostic()).into(),
             ));
         }
 
         if is_json {
-            let body = bounded_body(response, MAX_BODY).await?;
+            let body = bounded_body(response, json_limit).await?;
             return match self.decode(&body) {
                 Ok(message) => Ok(PostResponse::Json(message, response_session)),
                 Err(_) if !expects_reply => Ok(PostResponse::Accepted),
@@ -320,7 +348,10 @@ impl StreamableHttpClient for BoundedHttpClient {
             .is_some_and(|ty| has_media_type(ty, EVENT_STREAM_MIME_TYPE))
         {
             return Ok(PostResponse::Sse(
-                self.preserve_catalog(bounded_sse(response, max_event_size)),
+                self.preserve_catalog(bounded_sse(
+                    response,
+                    limits.max_sse_event_size.min(MAX_BODY),
+                )),
                 response_session,
             ));
         }
@@ -478,11 +509,26 @@ fn bounded_sse(response: Response, limit: usize) -> BoxedSseResponse {
 mod tests {
     use std::time::Duration;
 
-    use rmcp::model::{PingRequest, RequestId};
+    use rmcp::model::{CustomRequest, DiscoverRequest, PingRequest, RequestId, ServerResult};
+    use serde_json::json;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
 
     use super::*;
+
+    async fn serve_response(listener: TcpListener, response: &str) {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut socket = BufReader::new(socket);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+        }
+        socket.write_all(response.as_bytes()).await.unwrap();
+    }
 
     #[tokio::test]
     async fn rejects_advertised_and_streamed_oversize_before_eof() {
@@ -571,30 +617,17 @@ mod tests {
         ] {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("http://{}", listener.local_addr().unwrap()).into();
-            let serve = async {
-                let (socket, _) = listener.accept().await.unwrap();
-                let mut socket = BufReader::new(socket);
-                let mut line = String::new();
-                loop {
-                    line.clear();
-                    assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
-                    if line == "\r\n" {
-                        break;
-                    }
-                }
-                let reply = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\r\n{body}",
-                    body.len()
-                );
-                socket.write_all(reply.as_bytes()).await.unwrap();
-            };
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
             let message = ClientJsonRpcMessage::request(
                 ClientRequest::PingRequest(PingRequest::default()),
                 RequestId::Number(1),
             );
             let (_, result) = tokio::time::timeout(Duration::from_secs(5), async {
                 tokio::join!(
-                    serve,
+                    serve_response(listener, &reply),
                     client.post_message(url, message, None, None, HashMap::new())
                 )
             })
@@ -611,6 +644,107 @@ mod tests {
                 }
                 (_, result) => panic!("unexpected response for {content_type}: {result:?}"),
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn transport_post_applies_all_limits_and_preserves_catalog_results() {
+        let client = BoundedHttpClient::new(None).unwrap();
+        let catalog = json!({"skills": [], "nextCursor": "next", "extra": true});
+        let json = json!({"jsonrpc": "2.0", "id": 1, "result": catalog}).to_string();
+        let sse = format!("data: {json}\n\n");
+        let ok = StatusCode::OK;
+        let bad = StatusCode::BAD_REQUEST;
+        for (status, media, body, limit, error) in [
+            (ok, JSON_MIME_TYPE, json.as_str(), json.len(), None),
+            (ok, JSON_MIME_TYPE, json.as_str(), 8, Some("body exceeds 8")),
+            (
+                bad,
+                JSON_MIME_TYPE,
+                json.as_str(),
+                8,
+                Some("body exceeds 8"),
+            ),
+            (
+                bad,
+                "text/plain",
+                "legacy discovery rejection",
+                4,
+                Some("body exceeds 4"),
+            ),
+            (ok, EVENT_STREAM_MIME_TYPE, sse.as_str(), sse.len(), None),
+            (
+                ok,
+                EVENT_STREAM_MIME_TYPE,
+                sse.as_str(),
+                16,
+                Some("event exceeds 16"),
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap()).into();
+            let reply = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: {media}\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let request = if status == bad {
+                ClientRequest::DiscoverRequest(DiscoverRequest::default())
+            } else {
+                ClientRequest::CustomRequest(CustomRequest::new(
+                    crate::catalog_result::LIST_SKILLS,
+                    None,
+                ))
+            };
+            let message = ClientJsonRpcMessage::request(request, RequestId::Number(1));
+            let mut limits = StreamableHttpResponseLimits::default();
+            limits.max_json_response_size = if media == JSON_MIME_TYPE { limit } else { 1 };
+            limits.max_error_response_size = 4;
+            limits.max_sse_event_size = if media == EVENT_STREAM_MIME_TYPE {
+                limit
+            } else {
+                1
+            };
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let (_, response) = tokio::join!(
+                    serve_response(listener, &reply),
+                    client.post_message_with_response_limits(
+                        url,
+                        message,
+                        None,
+                        None,
+                        HashMap::new(),
+                        limits
+                    ),
+                );
+                let message = match response {
+                    Ok(PostResponse::Json(message, _)) => message,
+                    Ok(PostResponse::Sse(mut events, _)) => match events.next().await.unwrap() {
+                        Ok(event) => serde_json::from_str(&event.data.unwrap()).unwrap(),
+                        Err(actual) => {
+                            assert!(actual.to_string().contains(error.unwrap()), "{actual}");
+                            return;
+                        }
+                    },
+                    Err(actual) => {
+                        assert!(actual.to_string().contains(error.unwrap()), "{actual}");
+                        return;
+                    }
+                    Ok(other) => panic!("unexpected response: {other:?}"),
+                };
+                assert!(error.is_none(), "expected {error:?}");
+                let ServerJsonRpcMessage::Response(response) = message else {
+                    panic!("expected a JSON-RPC response")
+                };
+                let ServerResult::CustomResult(result) = response.result else {
+                    panic!("expected a raw catalog result")
+                };
+                assert_eq!(
+                    result.0.get(crate::catalog_result::RAW_CATALOG),
+                    Some(&catalog)
+                );
+            })
+            .await
+            .unwrap();
         }
     }
 

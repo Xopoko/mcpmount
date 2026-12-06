@@ -18,8 +18,9 @@ use rmcp::model::{
     ServerResult, SubscribeRequestParams, SubscriptionFilter, UnsubscribeRequestParams,
 };
 use rmcp::service::{
-    ClientInitializeError, ClientLifecycleMode, ClientServiceExt, NotificationContext, Peer,
-    PeerRequestOptions, RequestHandle, RoleClient, RunningService, ServiceError, Subscription,
+    ClientInitializeError, ClientLifecycleMode, NotificationContext, Peer, PeerRequestOptions,
+    RequestHandle, RoleClient, RunningService, ServiceError, Subscription,
+    serve_client_with_lifecycle_and_ct,
 };
 use rmcp::transport::{
     StreamableHttpClientTransport, Transport,
@@ -30,6 +31,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{OwnedSemaphorePermit, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep, timeout, timeout_at};
+use tokio_util::sync::CancellationToken;
 
 use crate::cache::{self, Cache, Data, FetchTime, ReadInterests};
 use crate::catalog_budget::CatalogBudget;
@@ -55,7 +57,10 @@ pub(crate) type Client = Peer<RoleClient>;
 pub(crate) type Session = RunningService<RoleClient, Cache>;
 
 #[cfg(any(windows, target_os = "macos"))]
-struct AccountedStdio(StdioTransport);
+struct AccountedStdio {
+    transport: StdioTransport,
+    shutdown: CancellationToken,
+}
 
 #[cfg(any(windows, target_os = "macos"))]
 impl Transport<RoleClient> for AccountedStdio {
@@ -77,20 +82,31 @@ impl Transport<RoleClient> for AccountedStdio {
                 .cloned(),
             _ => None,
         };
-        let sent = self.0.send(message);
+        let shutdown = self.shutdown.clone();
+        let sent = (!shutdown.is_cancelled()).then(|| self.transport.send(message));
         async move {
-            // Stdio acknowledges the write when it finishes or leaves the queue.
+            // Hold the reservation until the write finishes or shutdown discards it.
             let _reservation = reservation;
-            sent.await
+            let cancelled = || std::io::Error::from(std::io::ErrorKind::BrokenPipe);
+            let Some(sent) = sent else {
+                return Err(cancelled());
+            };
+            // Let rmcp finish draining when the server has stopped reading. The
+            // transport's close then aborts the writer and reaps the process.
+            tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => Err(cancelled()),
+                result = sent => result,
+            }
         }
     }
 
     async fn receive(&mut self) -> Option<ServerJsonRpcMessage> {
-        self.0.receive().await
+        self.transport.receive().await
     }
 
     async fn close(&mut self) -> std::io::Result<()> {
-        self.0.close().await
+        self.transport.close().await
     }
 }
 
@@ -354,7 +370,15 @@ pub(crate) async fn connect(
         }
         let transport = StdioTransport::spawn(cmd)?;
         #[cfg(any(windows, target_os = "macos"))]
-        let transport = AccountedStdio(transport);
+        {
+            let shutdown = CancellationToken::new();
+            let transport = AccountedStdio {
+                transport,
+                shutdown: shutdown.clone(),
+            };
+            return connect_with_shutdown(transport, true, shutdown).await;
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
         return connect_with_lifecycle(transport, true).await;
     }
     ensure!(command.is_empty(), "-- PROGRAM is only valid for stdio://");
@@ -363,7 +387,10 @@ pub(crate) async fn connect(
         matches!(endpoint.scheme(), "http" | "https"),
         "expected an http(s) endpoint or stdio://"
     );
-    let mut config = StreamableHttpClientTransportConfig::with_uri(uri.to_owned());
+    let mut config = StreamableHttpClientTransportConfig::with_uri(uri.to_owned())
+        // A legacy discovery rejection may carry a JSON-RPC error even without
+        // a JSON content type. Allow the same bounded body as for a JSON reply.
+        .max_error_response_size(crate::http::MAX_BODY);
     let token_command = match auth {
         Some(crate::credential::Auth::Static(token)) => {
             config = config.auth_header(token);
@@ -387,6 +414,14 @@ async fn connect_with_lifecycle<T: Transport<RoleClient> + 'static>(
     transport: T,
     allow_discover_retry: bool,
 ) -> Result<Session> {
+    connect_with_shutdown(transport, allow_discover_retry, CancellationToken::new()).await
+}
+
+async fn connect_with_shutdown<T: Transport<RoleClient> + 'static>(
+    transport: T,
+    allow_discover_retry: bool,
+    shutdown: CancellationToken,
+) -> Result<Session> {
     let deadline = Instant::now() + TIMEOUT;
     let preferred_versions = vec![ProtocolVersion::V_2026_07_28];
     let mode = ClientLifecycleMode::Auto {
@@ -399,6 +434,7 @@ async fn connect_with_lifecycle<T: Transport<RoleClient> + 'static>(
         deadline,
         allow_discover_retry.then_some(deadline),
         None,
+        shutdown.clone(),
     )
     .await;
     let Err(error) = session else {
@@ -419,7 +455,7 @@ async fn connect_with_lifecycle<T: Transport<RoleClient> + 'static>(
     {
         let mode = ClientLifecycleMode::Discover { preferred_versions };
         let (session, returned) =
-            startup_attempt(transport, mode, deadline, None, Some(discover)).await;
+            startup_attempt(transport, mode, deadline, None, Some(discover), shutdown).await;
         if let Some((transport, _)) = returned {
             close_failed_startup(transport, deadline).await;
         }
@@ -451,6 +487,7 @@ async fn startup_attempt<T: Transport<RoleClient> + 'static>(
     deadline: Instant,
     hold_deadline: Option<Instant>,
     replay: Option<DiscoverResult>,
+    shutdown: CancellationToken,
 ) -> (Result<Session>, Option<(T, StartupReplies)>) {
     let (return_transport, mut returned) = oneshot::channel();
     let transport = StartupTransport {
@@ -465,7 +502,7 @@ async fn startup_attempt<T: Transport<RoleClient> + 'static>(
     };
     let session = match timeout_at(
         deadline,
-        Cache::default().serve_with_lifecycle(transport, mode),
+        serve_client_with_lifecycle_and_ct(Cache::default(), transport, mode, shutdown),
     )
     .await
     {
@@ -494,7 +531,7 @@ struct StartupTransport<T> {
 
 impl<T> Drop for StartupTransport<T> {
     fn drop(&mut self) {
-        // rmcp 3.6 drops the transport on handshake failure without closing it.
+        // rmcp drops the transport on handshake failure without closing it.
         if let Some(sender) = self.return_transport.take() {
             let _ = sender.send((
                 self.inner.take().unwrap(),
@@ -1294,6 +1331,7 @@ mod tests {
     use super::*;
     use crate::tree::ROOT;
     use rmcp::model::ErrorCode;
+    use rmcp::service::ClientServiceExt;
     use rmcp::transport::async_rw::AsyncRwTransport;
     use std::process::Stdio;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufStream, DuplexStream, Lines};
