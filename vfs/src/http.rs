@@ -1,3 +1,4 @@
+// Modified in mcpmount, a project based on openai/mcpfs.
 use std::collections::HashMap;
 use std::future::ready;
 use std::io;
@@ -208,7 +209,7 @@ impl StreamableHttpClient for BoundedHttpClient {
             .map(str::to_owned);
         let is_json = content_type
             .as_deref()
-            .is_some_and(|ty| ty.starts_with(JSON_MIME_TYPE));
+            .is_some_and(|ty| has_media_type(ty, JSON_MIME_TYPE));
 
         if !status.is_success() {
             // Sessionless discovery can be rejected by a legacy server or by middleware.
@@ -268,7 +269,7 @@ impl StreamableHttpClient for BoundedHttpClient {
         }
         if content_type
             .as_deref()
-            .is_some_and(|ty| ty.starts_with(EVENT_STREAM_MIME_TYPE))
+            .is_some_and(|ty| has_media_type(ty, EVENT_STREAM_MIME_TYPE))
         {
             return Ok(PostResponse::Sse(
                 self.preserve_catalog(bounded_sse(response, max_event_size)),
@@ -277,6 +278,11 @@ impl StreamableHttpClient for BoundedHttpClient {
         }
         Err(HttpError::UnexpectedContentType(content_type))
     }
+}
+
+fn has_media_type(header: &str, expected: &str) -> bool {
+    let essence = header.split_once(';').map_or(header, |(value, _)| value);
+    essence.trim().eq_ignore_ascii_case(expected)
 }
 
 fn required_scope(challenge: &str) -> Option<String> {
@@ -459,6 +465,70 @@ mod tests {
                 if !status.is_success() {
                     assert!(err.to_string().contains(status.as_str()), "{err}");
                 }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn post_matches_media_type_essence_case_insensitively() {
+        let client = BoundedHttpClient::new().unwrap();
+        let json = r#"{"jsonrpc":"2.0","id":1,"result":{}}"#;
+        let sse = format!("data: {json}\n\n");
+        for (content_type, body, expected) in [
+            (
+                "Application/JSON; charset=utf-8",
+                json,
+                Some(JSON_MIME_TYPE),
+            ),
+            (
+                "Text/Event-Stream; charset=utf-8",
+                sse.as_str(),
+                Some(EVENT_STREAM_MIME_TYPE),
+            ),
+            ("application/json-extra", json, None),
+            ("text/event-stream-extra", sse.as_str(), None),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap()).into();
+            let serve = async {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = BufReader::new(socket);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            };
+            let message = ClientJsonRpcMessage::request(
+                ClientRequest::PingRequest(PingRequest::default()),
+                RequestId::Number(1),
+            );
+            let (_, result) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(
+                    serve,
+                    client.post_message(url, message, None, None, HashMap::new())
+                )
+            })
+            .await
+            .unwrap();
+            match (expected, result) {
+                (Some(JSON_MIME_TYPE), Ok(PostResponse::Json(..))) => {}
+                (Some(EVENT_STREAM_MIME_TYPE), Ok(PostResponse::Sse(mut events, _))) => {
+                    let event = events.next().await.unwrap().unwrap();
+                    assert_eq!(event.data.as_deref(), Some(json));
+                }
+                (None, Err(HttpError::UnexpectedContentType(actual))) => {
+                    assert_eq!(actual.as_deref(), Some(content_type));
+                }
+                (_, result) => panic!("unexpected response for {content_type}: {result:?}"),
             }
         }
     }
