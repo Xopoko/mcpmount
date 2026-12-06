@@ -2064,6 +2064,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancelled_tool_invocation_invalidates_cached_resource() {
+        let (_server, mut lines, endpoint) = http_fixture(&["--stall-post"]).await;
+        let args = [OsString::from(endpoint), OsString::from("unused-mount")];
+        let (_, servers, _) = crate::parse_mount(&args).unwrap();
+        let (vfs, sessions) =
+            crate::Vfs::connect(servers, crate::MountOptions::posix("mcpfs"), None)
+                .await
+                .unwrap();
+        let lookup = |components: &[&str]| {
+            components.iter().fold(ROOT, |parent, name| {
+                vfs.lookup(parent, std::ffi::OsStr::new(name)).unwrap().ino
+            })
+        };
+        let resource = lookup(&["resources", "cache", "fixture", "default"]);
+        let open = vfs.open(resource).await.unwrap();
+        assert_eq!(vfs.read(resource, open.fh, 0, 1).unwrap().as_ref(), b"1");
+        assert!(vfs.release(resource, open.fh));
+
+        let tool = lookup(&["tools", "do_stuff"]);
+        let handle = vfs.open(tool).await.unwrap().fh;
+        let call = {
+            let vfs = vfs.clone();
+            tokio::spawn(async move { vfs.invoke(tool, handle, Map::new()).await })
+        };
+        let marker = timeout(Duration::from_secs(3), lines.next_line()).await;
+        assert_eq!(marker.unwrap().unwrap().as_deref(), Some("stalled"));
+        call.abort();
+        assert!(matches!(call.await, Err(error) if error.is_cancelled()));
+        assert!(vfs.release(tool, handle));
+
+        let open = vfs.open(resource).await.unwrap();
+        assert_eq!(vfs.read(resource, open.fh, 0, 1).unwrap().as_ref(), b"2");
+        assert!(vfs.release(resource, open.fh));
+        sessions.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn tool_deadline_survives_a_blocked_stdio_write() {
         let mut command = server_command("--modern");
         command.push("--stop-reading".into());
