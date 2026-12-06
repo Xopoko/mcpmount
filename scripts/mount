@@ -1,6 +1,15 @@
 #!/usr/bin/env bash
 # Modified in mcpmount, a project based on openai/mcpfs.
 set -euo pipefail
+usage() {
+  echo 'usage: mount [--policy-command PROGRAM] [--request-timeout SECONDS] SERVER_URI MOUNTPOINT [--resource URI]... [--bearer-token-command PROGRAM] [-- PROGRAM ARG...]'
+  echo '       mount [--policy-command PROGRAM] [--request-timeout SECONDS] MOUNTPOINT --server NAME URI [--request-timeout SECONDS] [OPTIONS...] [--server NAME URI ...]'
+}
+if (( $# == 1 )) && [[ $1 == --help || $1 == -h ]]; then
+  usage
+  exit 0
+fi
+
 # Print the mountpoint the way parse_mount in vfs/src/session.rs reads the arguments,
 # followed by x so that command substitution keeps trailing newlines in the path.
 mountpoint() {
@@ -21,8 +30,7 @@ mountpoint() {
   fi
 }
 if ! dir=$(mountpoint "$@"); then
-  echo 'usage: mount [--policy-command PROGRAM] [--request-timeout SECONDS] SERVER_URI MOUNTPOINT [--resource URI]... [--bearer-token-command PROGRAM] [-- PROGRAM ARG...]' >&2
-  echo '       mount [--policy-command PROGRAM] [--request-timeout SECONDS] MOUNTPOINT --server NAME URI [--request-timeout SECONDS] [OPTIONS...] [--server NAME URI ...]' >&2
+  usage >&2
   exit 2
 fi
 dir=${dir%x}

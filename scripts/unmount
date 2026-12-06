@@ -1,4 +1,9 @@
 #!/usr/bin/env bash
+# Modified in mcpmount, a project based on openai/mcpfs.
 set -euo pipefail
+if (( $# == 1 )) && [[ $1 == --help || $1 == -h ]]; then
+  echo 'usage: unmount MOUNTPOINT'
+  exit 0
+fi
 if (( $# != 1 )); then echo 'usage: unmount MOUNTPOINT' >&2; exit 2; fi
 exec fusermount3 -u -- "$1"
