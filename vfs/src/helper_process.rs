@@ -4,6 +4,7 @@ use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::time::Instant;
 
 const MAX_STDOUT: u64 = 64 * 1024;
 
@@ -18,19 +19,40 @@ pub(crate) async fn run(
     removed_envs: &[String],
     timeout: Duration,
 ) -> io::Result<Output> {
-    tokio::time::timeout(timeout, run_inner(program, input, removed_envs))
+    let deadline = Instant::now() + timeout;
+    let run = run_inner(
+        program,
+        input,
+        removed_envs,
+        #[cfg(windows)]
+        deadline,
+    );
+    tokio::time::timeout_at(deadline, run)
         .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "timed out"))?
+        .map_err(|_| timed_out())?
+}
+
+fn timed_out() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "timed out")
 }
 
 async fn run_inner(
     program: &Path,
     input: Option<&[u8]>,
     removed_envs: &[String],
+    #[cfg(windows)] deadline: Instant,
 ) -> io::Result<Output> {
     #[cfg(windows)]
-    let mut command = crate::stdio::windows::command(program.as_os_str(), &[], removed_envs)
-        .map_err(|error| io::Error::new(error.kind(), "could not resolve program"))?;
+    let mut command = {
+        let program = program.to_owned();
+        let removed_envs = removed_envs.to_vec();
+        tokio::task::spawn_blocking(move || {
+            crate::stdio::windows::command(program.as_os_str(), &[], &removed_envs)
+        })
+        .await
+        .map_err(|_| io::Error::other("could not resolve program"))?
+        .map_err(|error| io::Error::new(error.kind(), "could not resolve program"))?
+    };
     #[cfg(unix)]
     let mut command = tokio::process::Command::new(program);
     command
@@ -55,7 +77,12 @@ async fn run_inner(
     #[cfg(target_os = "linux")]
     let mut child = command.spawn()?;
     #[cfg(windows)]
-    let (mut child, job) = crate::stdio::windows::job::Job::spawn(&mut command)?;
+    let (mut child, job) = {
+        if Instant::now() >= deadline {
+            return Err(timed_out());
+        }
+        crate::stdio::windows::job::Job::spawn(&mut command)?
+    };
     let stdin = child.stdin.take();
     let stdout = child.stdout.take().expect("piped stdout");
     let write = async move {
@@ -163,6 +190,37 @@ mod tests {
         .await
         .unwrap();
         assert!(output.status.success());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn helper_resolution_respects_the_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = python_helper(
+            dir.path(),
+            "from pathlib import Path\nPath(__file__).with_name('started').touch()\n",
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let result = runtime.block_on(async {
+            let (started, wait_for_start) = tokio::sync::oneshot::channel();
+            let (release, wait_for_release) = std::sync::mpsc::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                wait_for_release.recv().unwrap();
+            });
+            wait_for_start.await.unwrap();
+            let result = run(&program, None, &[], Duration::from_secs(1)).await;
+            release.send(()).unwrap();
+            blocker.await.unwrap();
+            result
+        });
+        drop(runtime);
+        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::TimedOut));
+        assert!(!dir.path().join("started").exists());
     }
 
     #[cfg(target_os = "linux")]
