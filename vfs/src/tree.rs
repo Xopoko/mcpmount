@@ -224,7 +224,7 @@ impl Paths {
         ensure!(
             matches!(
                 (naming, tools),
-                (NamingPolicy::Posix, ToolForm::Bash(_))
+                (NamingPolicy::Posix, ToolForm::Bash { .. })
                     | (NamingPolicy::Windows, ToolForm::Executable(_))
             ),
             "tool form must match the naming policy"
@@ -296,16 +296,19 @@ impl Paths {
         command: &str,
     ) -> Result<Entry> {
         let (executable, mime): (_, &[u8]) = match tools {
-            ToolForm::Bash(helper) => {
-                // Help and options have per-tool bounds. The helper path does not.
+            ToolForm::Bash {
+                helper,
+                interpreter,
+            } => {
                 let available = self
                     .bytes
                     .remaining()
-                    .saturating_sub(include_bytes!("tool.sh").len());
+                    .saturating_sub(include_bytes!("tool.sh").len())
+                    .saturating_sub(crate::tool::script_shebang_len(interpreter));
                 crate::tool::quoted_len(helper.as_os_str().as_encoded_bytes(), available)
                     .context("catalog exceeds mount byte limit")?;
                 (
-                    Executable::script(crate::tool::script(helper, name, desc)),
+                    Executable::script(crate::tool::script(helper, interpreter, name, desc)),
                     b"text/x-shellscript",
                 )
             }
@@ -962,10 +965,14 @@ impl Tree {
 
     pub(crate) fn finish(&mut self, tools: &ToolForm) -> Result<()> {
         let ToolForm::Executable(image) = tools else {
-            let ToolForm::Bash(helper) = tools else {
+            let ToolForm::Bash {
+                helper,
+                interpreter,
+            } = tools
+            else {
                 unreachable!()
             };
-            return self.add_search(helper);
+            return self.add_search(helper, interpreter);
         };
         self.bytes.charge(self.nodes.len() * size_of::<usize>())?;
         let mut tails = vec![0; self.nodes.len()];
@@ -1007,8 +1014,8 @@ impl Tree {
         self.windows_skill_files.contains(&ino)
     }
 
-    pub(crate) fn add_search(&mut self, executable: &Path) -> Result<()> {
-        let script = crate::search::script(executable, self, &self.bytes)?;
+    fn add_search(&mut self, executable: &Path, interpreter: &Path) -> Result<()> {
+        let script = crate::search::script(executable, interpreter, self, &self.bytes)?;
         self.bytes.charge(b"text/x-shellscript".len())?;
         self.add_node(
             ROOT,
@@ -1050,7 +1057,7 @@ mod tests {
             add_resource(&mut paths, &uri, Entry::resource(&uri, &desc)).unwrap();
         }
         let mut tree = Tree::build(paths).unwrap();
-        tree.add_search(Path::new("mcpfs")).unwrap();
+        tree.finish(&ToolForm::bash("mcpfs")).unwrap();
     }
 
     #[test]
@@ -1125,13 +1132,28 @@ mod tests {
         let mut paths = Paths::default();
         let budget = paths.bytes.clone();
         let helper = Path::new("mcpfs");
+        let interpreter = Path::new("/nix/store/example-bash/bin/bash");
         let name = "lookup";
         let desc = json!({"inputSchema": {"type": "object"}, "description": "Find a record"});
-        let form = ToolForm::Bash(helper.into());
+        let form = ToolForm::Bash {
+            helper: helper.into(),
+            interpreter: interpreter.into(),
+        };
+        let shebang = b"#!/nix/store/example-bash/bin/bash\n";
+        let helper_bytes =
+            crate::tool::quoted_len(helper.as_os_str().as_encoded_bytes(), 32).unwrap();
+        let short = Paths {
+            bytes: CatalogBudget::with_limit(
+                include_bytes!("tool.sh").len() + helper_bytes + shebang.len() - 1,
+            ),
+            ..Paths::default()
+        };
+        assert!(short.tool_entry(name, &desc, &form, name).is_err());
         let entry = paths.tool_entry(name, &desc, &form, name).unwrap();
         let Kind::Tool(tool) = &entry.kind else {
             unreachable!()
         };
+        assert!(tool.executable.image.starts_with(shebang));
         let tool_bytes =
             tool.executable.image.len() + entry.attrs.values().map(Vec::len).sum::<usize>();
         let before = budget.remaining();
@@ -1141,15 +1163,17 @@ mod tests {
         assert!(before - budget.remaining() >= tool_bytes);
 
         let tree = Tree::build(paths).unwrap();
-        let expected = crate::search::script(helper, &tree, &CatalogBudget::default()).unwrap();
+        let expected =
+            crate::search::script(helper, interpreter, &tree, &CatalogBudget::default()).unwrap();
+        assert!(expected.starts_with(shebang));
         // Leave the actual mount budget one byte short of its generated index.
         budget
             .charge(budget.remaining() - (expected.len() - 1))
             .unwrap();
-        assert!(crate::search::script(helper, &tree, &tree.bytes).is_err());
+        assert!(crate::search::script(helper, interpreter, &tree, &tree.bytes).is_err());
         let exact = CatalogBudget::with_limit(expected.len());
         assert_eq!(
-            crate::search::script(helper, &tree, &exact).unwrap(),
+            crate::search::script(helper, interpreter, &tree, &exact).unwrap(),
             expected
         );
         assert_eq!(exact.remaining(), 0);
@@ -1195,7 +1219,7 @@ mod tests {
             tree.node(dir2).unwrap().parent
         );
 
-        tree.add_search(Path::new("mcpfs")).unwrap();
+        tree.finish(&ToolForm::bash("mcpfs")).unwrap();
         let Kind::Search(index) = &tree.node(inode_at(&tree, "search")).unwrap().entry.kind else {
             unreachable!()
         };
@@ -1267,7 +1291,7 @@ mod tests {
             trees.push((name.into(), Tree::build(paths).unwrap()));
         }
         let mut tree = Tree::merge(trees).unwrap();
-        tree.add_search(Path::new("mcpfs")).unwrap();
+        tree.finish(&ToolForm::bash("mcpfs")).unwrap();
         let occurrences = 1 + tree
             .nodes
             .iter()

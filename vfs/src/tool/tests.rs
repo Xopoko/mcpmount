@@ -26,7 +26,12 @@ fn descriptor() -> Value {
 
 // Capture the argv that the generated script would exec. The kernel test uses the real helper.
 fn shell(desc: &Value, args: &[&str]) -> Output {
-    let script = script(Path::new("/a b/c'd"), desc["name"].as_str().unwrap(), desc);
+    let script = script(
+        Path::new("/a b/c'd"),
+        Path::new(DEFAULT_BASH),
+        desc["name"].as_str().unwrap(),
+        desc,
+    );
     shell_script(&script, args)
 }
 
@@ -41,16 +46,16 @@ fn shell_script(script: &[u8], args: &[&str]) -> Output {
         .unwrap()
         .write_all(script)
         .unwrap();
-    let output = Command::new("/bin/bash")
+    let output = Command::new("bash")
         .args([
             "-c",
-            "exec() { printf '%s\\0' \"$@\"; exit 0; }; script=$1; shift; source \"$script\"",
+            "PATH=/no-external-commands; exec() { printf '%s\\0' \"$@\"; exit 0; }; script=$1; shift; source \"$script\"",
             "mounted tool",
         ])
         .arg(&path)
         .args(args)
         .env_clear()
-        .env("PATH", "/no-external-commands")
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .output();
     std::fs::remove_file(path).unwrap();
     output.unwrap()
@@ -163,11 +168,14 @@ fn synopsis_shows_named_input_for_an_optional_argument_object() {
 #[test]
 fn script_starts_with_readable_metadata_comments() {
     let desc = descriptor();
-    let source = String::from_utf8(script(Path::new("/driver"), "choose", &desc)).unwrap();
+    let bash = Path::new("/nix/store/example-bash/bin/bash");
+    let source = String::from_utf8(script(Path::new("/driver"), bash, "choose", &desc)).unwrap();
     let (header, logic) = source
         .split_once("\n\n# --- Executable logic ---\n")
         .unwrap();
-    assert!(header.starts_with("#!/bin/bash\n# NAME\n#   choose\n#\n# DESCRIPTION\n"));
+    let (shebang, comments) = header.split_once('\n').unwrap();
+    assert_eq!(shebang.strip_prefix("#!").unwrap(), bash.to_str().unwrap());
+    assert!(comments.starts_with("# NAME\n#   choose\n#\n# DESCRIPTION\n"));
     assert!(header.lines().all(|line| line.starts_with('#')));
     let help = shell(&desc, &["--help"]);
     assert!(help.status.success());
@@ -459,8 +467,16 @@ fn root_reference_exposes_its_named_properties() {
 fn help_limit_counts_shell_comment_bytes_and_retains_named_options() {
     let mut desc = descriptor();
     desc["description"] = json!("Choose café.\n\nChoose a size.");
-    let generate =
-        |limit| script_with_limits(Path::new("/a b/c'd"), "choose", &desc, limit, OPTION_LIMIT);
+    let generate = |limit| {
+        script_with_limits(
+            Path::new("/a b/c'd"),
+            Path::new(DEFAULT_BASH),
+            "choose",
+            &desc,
+            limit,
+            OPTION_LIMIT,
+        )
+    };
     let normal = generate(HELP_LIMIT);
     let header = std::str::from_utf8(&normal)
         .unwrap()
@@ -489,8 +505,16 @@ fn option_limit_counts_escaped_bytes_and_falls_back_to_explicit_json() {
     let desc = json!({"inputSchema": {"type":"object", "properties": {
         "name's": {"type":"string"}, "quantity": {"type":"integer"}
     }}});
-    let generate =
-        |limit| script_with_limits(Path::new("/a b/c'd"), "choose", &desc, HELP_LIMIT, limit);
+    let generate = |limit| {
+        script_with_limits(
+            Path::new("/a b/c'd"),
+            Path::new(DEFAULT_BASH),
+            "choose",
+            &desc,
+            HELP_LIMIT,
+            limit,
+        )
+    };
     let normal = generate(OPTION_LIMIT);
     let script = std::str::from_utf8(&normal).unwrap();
     let (_, cases) = script.split_once("  case \"$1\" in\n").unwrap();

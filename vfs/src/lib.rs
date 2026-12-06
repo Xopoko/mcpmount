@@ -108,8 +108,23 @@ pub enum NamingPolicy {
 /// Bytes exposed by tool and search inodes.
 #[derive(Clone)]
 pub enum ToolForm {
-    Bash(PathBuf),
+    Bash {
+        helper: PathBuf,
+        interpreter: PathBuf,
+    },
     Executable(Arc<[u8]>),
+}
+
+pub(crate) const DEFAULT_BASH: &str = "/bin/bash";
+
+impl ToolForm {
+    /// Generate scripts for clients that have Bash at /bin/bash.
+    pub fn bash(helper: impl Into<PathBuf>) -> Self {
+        Self::Bash {
+            helper: helper.into(),
+            interpreter: DEFAULT_BASH.into(),
+        }
+    }
 }
 
 /// Catalog projection and the default deadline for resource reads and tool calls.
@@ -125,7 +140,7 @@ impl MountOptions {
         Self {
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             naming: NamingPolicy::Posix,
-            tools: ToolForm::Bash(helper.into()),
+            tools: ToolForm::bash(helper),
         }
     }
 

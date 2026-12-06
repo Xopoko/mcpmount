@@ -150,13 +150,21 @@ pub(crate) fn descriptor(
 }
 
 /// Generate one executable with a catalog snapshot in shell comments after exec.
-pub(crate) fn script(executable: &Path, tree: &Tree, budget: &CatalogBudget) -> Result<Vec<u8>> {
-    crate::tool::quoted_len(
-        executable.as_os_str().as_encoded_bytes(),
-        budget.remaining(),
-    )
-    .context("catalog exceeds mount byte limit")?;
-    let mut header = b"#!/bin/bash\n# Search mounted MCP names and descriptions. Run with --help for usage.\nexec ".to_vec();
+pub(crate) fn script(
+    executable: &Path,
+    interpreter: &Path,
+    tree: &Tree,
+    budget: &CatalogBudget,
+) -> Result<Vec<u8>> {
+    let available = budget
+        .remaining()
+        .saturating_sub(crate::tool::script_shebang_len(interpreter));
+    crate::tool::quoted_len(executable.as_os_str().as_encoded_bytes(), available)
+        .context("catalog exceeds mount byte limit")?;
+    let mut header = crate::tool::script_shebang(interpreter);
+    header.extend_from_slice(
+        b"# Search mounted MCP names and descriptions. Run with --help for usage.\nexec ",
+    );
     crate::tool::shell_word(&mut header, executable.as_os_str().as_encoded_bytes());
     header.extend_from_slice(b" search \"$0\" \"$@\"\n\n# Catalog snapshot\n");
     budget.write_bytes(|out| {
@@ -340,7 +348,12 @@ mod tests {
         let tree = Tree::build(paths).unwrap();
         let build_indexes = |budget: &CatalogBudget| -> Result<_> {
             Ok((
-                script(Path::new("mcpfs"), &tree, budget)?,
+                script(
+                    Path::new("mcpfs"),
+                    Path::new(crate::DEFAULT_BASH),
+                    &tree,
+                    budget,
+                )?,
                 descriptor(&tree, ROOT, "", budget)?,
             ))
         };

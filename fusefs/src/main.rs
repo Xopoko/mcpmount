@@ -8,8 +8,9 @@ use std::process::ExitCode;
 use {
     anyhow::{Context, Result, ensure},
     fuser::MountOption,
-    mcpfs_vfs::{MountOptions, Vfs, parse_mount},
-    std::ffi::OsString,
+    mcpfs_vfs::{MountOptions, ToolForm, Vfs, parse_mount},
+    std::ffi::{CString, OsStr, OsString},
+    std::path::{Path, PathBuf},
     tokio::runtime::Runtime,
 };
 
@@ -22,6 +23,36 @@ mcpfs-fusefs mount [--policy-command PROGRAM] [--request-timeout SECONDS] MOUNTP
 In a named mount, --command consumes arguments up to the next --server.";
 
 #[cfg(target_os = "linux")]
+fn executable_interpreter(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    // The kernel reads 256 bytes and uses spaces and tabs as separators.
+    if bytes.len() + 3 > 256
+        || bytes
+            .iter()
+            .any(|byte| matches!(byte, b' ' | b'\t' | b'\n'))
+        || !path.metadata().is_ok_and(|metadata| metadata.is_file())
+    {
+        return false;
+    }
+    let Ok(path) = CString::new(bytes) else {
+        return false;
+    };
+    // SAFETY: path is a NUL-terminated string valid for the duration of the call.
+    unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), libc::X_OK, libc::AT_EACCESS) == 0 }
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_bash(default: &Path, path: Option<&OsStr>) -> Option<PathBuf> {
+    if executable_interpreter(default) {
+        return Some(default.into());
+    }
+    path.into_iter()
+        .flat_map(std::env::split_paths)
+        .filter_map(|dir| std::path::absolute(dir.join("bash")).ok())
+        .find(|candidate| executable_interpreter(candidate))
+}
+
+#[cfg(target_os = "linux")]
 fn mount(args: &[OsString]) -> Result<bool> {
     let (mountpoint, servers, request_timeout) = parse_mount(args)?;
     ensure!(
@@ -30,7 +61,14 @@ fn mount(args: &[OsString]) -> Result<bool> {
     );
     let rt = Runtime::new()?;
     let helper = std::env::current_exe()?;
-    let mut options = MountOptions::posix(helper);
+    let path = std::env::var_os("PATH");
+    let interpreter = resolve_bash(Path::new("/bin/bash"), path.as_deref())
+        .context("no executable Bash interpreter for FUSE scripts (checked /bin/bash and PATH)")?;
+    let mut options = MountOptions::posix(&helper);
+    options.tools = ToolForm::Bash {
+        helper,
+        interpreter,
+    };
     options.request_timeout = request_timeout;
     let (vfs, sessions) = rt.block_on(Vfs::connect(servers, options, None))?;
     let fs = fs::Mount::new(vfs, rt.handle().clone());
@@ -89,4 +127,36 @@ fn main() -> ExitCode {
 fn main() -> ExitCode {
     eprintln!("mcpfs-fusefs: Linux only");
     ExitCode::FAILURE
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn bash_resolution_prefers_executable_default_and_skips_non_executable_files() {
+        let root = std::env::temp_dir().join(format!("mcpfs-bash-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let blocked = root.join("blocked");
+        let usable = root.join("usable");
+        let unrepresentable = root.join("has spaces");
+        for dir in [&blocked, &usable, &unrepresentable] {
+            fs::create_dir(dir).unwrap();
+            let bash = dir.join("bash");
+            fs::write(&bash, "").unwrap();
+            let mode = if dir == &blocked { 0o644 } else { 0o755 };
+            fs::set_permissions(bash, fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let path = std::env::join_paths([&blocked, &unrepresentable, &usable]).unwrap();
+        let default = usable.join("bash");
+        let preferred = resolve_bash(&default, None);
+        let fallback = resolve_bash(&blocked.join("bash"), Some(&path));
+        let missing = resolve_bash(&blocked.join("bash"), None);
+        fs::remove_dir_all(root).unwrap();
+        assert_eq!(preferred.as_ref(), Some(&default));
+        assert_eq!(fallback, Some(default));
+        assert_eq!(missing, None);
+    }
 }

@@ -1915,7 +1915,7 @@ while time.monotonic() < end:
             let tree = catalog(
                 service.peer(),
                 &[],
-                &crate::ToolForm::Bash("mcpfs".into()),
+                &crate::ToolForm::bash("mcpfs"),
                 Paths::default(),
             )
             .await
@@ -1945,7 +1945,7 @@ while time.monotonic() < end:
         let tree = catalog(
             service.peer(),
             &[],
-            &crate::ToolForm::Bash("mcpfs".into()),
+            &crate::ToolForm::bash("mcpfs"),
             Paths::default(),
         )
         .await
@@ -1979,7 +1979,7 @@ while time.monotonic() < end:
         let tree = catalog(
             client,
             &[],
-            &crate::ToolForm::Bash("mcpfs".into()),
+            &crate::ToolForm::bash("mcpfs"),
             Paths::default(),
         )
         .await
@@ -2531,7 +2531,7 @@ while time.monotonic() < end:
                 let tree = catalog(
                     service.peer(),
                     &extra,
-                    &crate::ToolForm::Bash("mcpfs".into()),
+                    &crate::ToolForm::bash("mcpfs"),
                     Paths::default(),
                 )
                 .await
@@ -2699,7 +2699,7 @@ while time.monotonic() < end:
                 let tree = catalog(
                     service.peer(),
                     &[],
-                    &crate::ToolForm::Bash("mcpfs".into()),
+                    &crate::ToolForm::bash("mcpfs"),
                     Paths::default(),
                 )
                 .await

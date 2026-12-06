@@ -481,7 +481,7 @@ mod tests {
             start_servers(
                 servers,
                 NamingPolicy::Posix,
-                ToolForm::Bash("mcpfs".into()),
+                ToolForm::bash("mcpfs"),
                 std::future::pending(),
             ),
         )

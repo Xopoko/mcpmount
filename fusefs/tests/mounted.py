@@ -1,3 +1,4 @@
+# Modified in mcpmount, a project based on openai/mcpfs.
 """Exercise the Linux kernel FUSE ABI through ordinary filesystem syscalls."""
 
 import concurrent.futures
@@ -21,14 +22,28 @@ def invoke(path, value, *, expected=0):
     return json.loads(result.stdout)
 
 
-def run_search(root, *args):
-    return subprocess.check_output([root / "search", *args], text=True, timeout=10).splitlines()
+def run_search(root, *args, env=None):
+    return subprocess.check_output(
+        [root / "search", *args], text=True, timeout=10, env=env
+    ).splitlines()
+
+
+def check_shebang(script, root):
+    shebang = script.split(b"\n", 1)[0]
+    assert shebang.startswith(b"#!/")
+    bash = Path(os.fsdecode(shebang[2:]))
+    assert bash.is_file() and os.access(bash, os.X_OK)
+    if Path("/bin/bash").is_file() and os.access("/bin/bash", os.X_OK):
+        assert bash == Path("/bin/bash")
+    assert (root / "search").read_bytes().split(b"\n", 1)[0] == shebang
 
 
 def check_search(root, request_log):
     assert os.access(root / "search", os.X_OK)
     before = request_log.read_bytes()
-    assert run_search(root, "BAD/TOOL") == ["tools/bad%2Ftool"]
+    isolated = dict(os.environ, PATH="/no-external-commands")
+    isolated.pop("BASH_ENV", None)
+    assert run_search(root, "BAD/TOOL", env=isolated) == ["tools/bad%2Ftool"]
     assert "tools/lookup" in run_search(root, "--tools", "THE ARGUMENTS")
     assert run_search(root, "--resources", "NESTED GUIDE") == ["resources/foo/a/b/c"]
     assert run_search(root, "--resources", "PAGINATED RESOURCE NOTE") == ["resources/foo/a/b/c"]
@@ -84,7 +99,7 @@ def check(root, call_log, request_log):
     assert resource.read_bytes() == skill.read_bytes()
     tool = root / "tools/do_stuff"
     script = tool.read_bytes()
-    assert script.startswith(b"#!/bin/bash\n")
+    check_shebang(script, root)
     assert tool.stat().st_size == len(script)
     assert os.access(tool, os.X_OK) and not os.access(skill, os.X_OK)
     assert json.loads(os.getxattr(tool, "user.mcp.input_schema"))["type"] == "object"
@@ -282,7 +297,7 @@ def check_concurrent_requests(root, gate):
         assert "lookup" in os.listdir(tools)
         lookup = tools / "lookup"
         script = lookup.read_bytes()
-        assert script.startswith(b"#!/bin/bash\n")
+        check_shebang(script, root)
         assert lookup.stat().st_size == len(script)
         assert os.getxattr(lookup, "user.mcp.name") == b"lookup"
         assert (root / "resources/foo/a/b/c").read_text() == "foo://a/b/c\n"

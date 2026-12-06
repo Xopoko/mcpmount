@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::MAX_TOOL_INPUT;
+use crate::{DEFAULT_BASH, MAX_TOOL_INPUT};
 
 // Use literal shell words for paths and case patterns, including quotes.
 pub(crate) fn shell_word(script: &mut Vec<u8>, bytes: &[u8]) {
@@ -23,6 +23,18 @@ pub(crate) fn shell_word(script: &mut Vec<u8>, bytes: &[u8]) {
         }
     }
     script.push(b'\'');
+}
+
+pub(crate) fn script_shebang_len(interpreter: &Path) -> usize {
+    interpreter.as_os_str().len() + b"#!\n".len()
+}
+
+pub(crate) fn script_shebang(interpreter: &Path) -> Vec<u8> {
+    let mut line = Vec::with_capacity(script_shebang_len(interpreter));
+    line.extend_from_slice(b"#!");
+    line.extend_from_slice(interpreter.as_os_str().as_encoded_bytes());
+    line.push(b'\n');
+    line
 }
 
 const HELP_LIMIT: usize = 64 * 1024;
@@ -104,7 +116,13 @@ struct ToolHelp<'a> {
 }
 
 impl<'a> ToolHelp<'a> {
-    fn new(name: &str, desc: &'a Value, help_limit: usize, option_limit: usize) -> Self {
+    fn new(
+        interpreter: &Path,
+        name: &str,
+        desc: &'a Value,
+        help_limit: usize,
+        option_limit: usize,
+    ) -> Self {
         let input = &desc["inputSchema"];
         let default_empty = help::defaults_to_empty_object(input);
         let options = help::option_types(input, option_limit);
@@ -112,7 +130,7 @@ impl<'a> ToolHelp<'a> {
             .as_ref()
             .and_then(|options| option_table(&options.fields, &options.fallback, option_limit));
         let options = options.filter(|_| table.is_some());
-        let mut header = b"#!/bin/bash\n".to_vec();
+        let mut header = script_shebang(interpreter);
         help::write_header(
             &mut header,
             name,
@@ -136,7 +154,13 @@ pub(crate) fn descriptor(name: &str, command: &str, desc: &Value) -> Result<Vec<
         default_empty,
         options,
         ..
-    } = ToolHelp::new(name, desc, HELP_LIMIT, OPTION_LIMIT);
+    } = ToolHelp::new(
+        Path::new(DEFAULT_BASH),
+        name,
+        desc,
+        HELP_LIMIT,
+        OPTION_LIMIT,
+    );
     let mut help = String::new();
     for line in std::str::from_utf8(&header)?.lines().skip(1) {
         help.push_str(line.strip_prefix("# ").unwrap_or(""));
@@ -200,12 +224,20 @@ fn rename_synopsis(help: &str, old: &str, new: &str) -> String {
     renamed
 }
 
-pub(crate) fn script(executable: &Path, name: &str, desc: &Value) -> Vec<u8> {
-    script_with_limits(executable, name, desc, HELP_LIMIT, OPTION_LIMIT)
+pub(crate) fn script(executable: &Path, interpreter: &Path, name: &str, desc: &Value) -> Vec<u8> {
+    script_with_limits(
+        executable,
+        interpreter,
+        name,
+        desc,
+        HELP_LIMIT,
+        OPTION_LIMIT,
+    )
 }
 
 fn script_with_limits(
     executable: &Path,
+    interpreter: &Path,
     name: &str,
     desc: &Value,
     help_limit: usize,
@@ -216,7 +248,7 @@ fn script_with_limits(
         default_empty,
         table,
         ..
-    } = ToolHelp::new(name, desc, help_limit, option_limit);
+    } = ToolHelp::new(interpreter, name, desc, help_limit, option_limit);
     let mut out = header;
     out.extend_from_slice(b"\n# --- Executable logic ---\ndriver=");
     shell_word(&mut out, executable.as_os_str().as_encoded_bytes());
@@ -339,7 +371,7 @@ fn executable_help_uses_the_same_header_and_option_fallback_as_the_bash_script()
             "additionalProperties": false
         }
     });
-    let shell = script(Path::new("mcpfs"), "nul.", &schema);
+    let shell = script(Path::new("mcpfs"), Path::new(DEFAULT_BASH), "nul.", &schema);
     let shell = std::str::from_utf8(&shell).unwrap();
     let expected_help: String = shell
         .lines()
