@@ -13,14 +13,16 @@ fi
 # Print the mountpoint the way parse_mount in vfs/src/session.rs reads the arguments,
 # followed by x so that command substitution keeps trailing newlines in the path.
 mountpoint() {
-  while [[ ${2-} != --server && ( ${1-} == --request-timeout || ${1-} == --policy-command ) ]]; do
+  while [[ ${2-} != --server && ! ( ${2-} == --request-timeout && ${4-} == --server ) &&
+           ( ${1-} == --request-timeout || ${1-} == --policy-command ) ]]; do
     (( $# >= 2 )) || return 1
     shift 2
   done
   (( $# >= 2 )) || return 1
   local first=$1
   shift
-  if [[ $1 == --request-timeout && ${2-} != -- && ${2-} != --resource && ${3-} == --server ]]; then
+  if [[ $1 == --request-timeout && ${2-} != -- && ${2-} != --resource &&
+        ${2-} != --bearer-token-command && ${3-} == --server ]]; then
     shift 2
   fi
   if [[ $1 == --server ]]; then

@@ -209,7 +209,9 @@ fn leading_options<'a>(
 ) -> Result<&'a [OsString]> {
     // In the legacy named form the first token is a mountpoint, even if it
     // spells an option. In the single-server form the second token is positional.
-    while args.get(1).is_none_or(|arg| arg != "--server") {
+    while !matches!(args, [_, flag, ..] if flag == "--server")
+        && !matches!(args, [_, flag, _, server, ..] if flag == "--request-timeout" && server == "--server")
+    {
         match args {
             [flag, ..] if flag == "--request-timeout" => {
                 args = take_request_timeout(args, timeout)?;
@@ -244,6 +246,7 @@ pub fn parse_mount(args: &[OsString]) -> Result<(&Path, Vec<Server>, Duration)> 
             if flag == "--request-timeout"
                 && seconds != "--"
                 && seconds != "--resource"
+                && seconds != "--bearer-token-command"
                 && server == "--server" =>
         {
             take_request_timeout(options, &mut timeout)?
@@ -687,6 +690,42 @@ mod tests {
             assert_eq!(servers[0].command, ["python3", "server.py"]);
             assert_eq!(timeout, DEFAULT_REQUEST_TIMEOUT);
         }
+    }
+
+    #[test]
+    fn legacy_named_mountpoint_can_spell_policy_command_before_timeout() {
+        let args = [
+            "--policy-command",
+            "--request-timeout",
+            "2",
+            "--server",
+            "a",
+            "https://example.test",
+        ]
+        .map(OsString::from);
+        let (mount, servers, timeout) = parse_mount(&args).unwrap();
+        assert_eq!(mount, Path::new("--policy-command"));
+        assert_eq!(timeout, Duration::from_secs(2));
+        assert!(command_policy(&servers).is_none());
+    }
+
+    #[test]
+    fn legacy_request_timeout_mountpoint_can_precede_a_credential_command() {
+        let args = [
+            "https://example.test",
+            "--request-timeout",
+            "--bearer-token-command",
+            "--server",
+        ]
+        .map(OsString::from);
+        let (mount, servers, timeout) = parse_mount(&args).unwrap();
+        assert_eq!(mount, Path::new("--request-timeout"));
+        assert_eq!(timeout, DEFAULT_REQUEST_TIMEOUT);
+        assert!(servers[0].name.is_none());
+        assert_eq!(
+            servers[0].token_command.as_deref(),
+            Some(Path::new("--server"))
+        );
     }
 
     #[test]
