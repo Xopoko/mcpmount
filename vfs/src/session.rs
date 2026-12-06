@@ -76,18 +76,16 @@ impl Server {
                 _ => bail!("expected MCP server options"),
             }
         }
-        if server.name.is_some() {
-            if server.uri == "stdio://" {
-                ensure!(
-                    !server.command.is_empty(),
-                    "stdio:// requires --command PROGRAM [ARGS...]"
-                );
-            } else {
-                ensure!(
-                    server.command.is_empty(),
-                    "--command is only valid for stdio://"
-                );
-            }
+        if server.uri == "stdio://" {
+            ensure!(
+                !server.command.is_empty(),
+                "stdio:// requires {command_flag} PROGRAM [ARGS...]"
+            );
+        } else {
+            ensure!(
+                server.command.is_empty(),
+                "{command_flag} is only valid for stdio://"
+            );
         }
         Ok(server)
     }
@@ -460,6 +458,22 @@ mod tests {
         assert_eq!(servers[0].name, None);
         assert_eq!(servers[0].resources, ["file://a"]);
         assert_eq!(servers[0].command, ["fixture"]);
+    }
+
+    #[test]
+    fn legacy_mount_rejects_missing_stdio_program() {
+        for args in [&["stdio://", "/mount"][..], &["stdio://", "/mount", "--"]] {
+            let args: Vec<_> = args.iter().map(OsString::from).collect();
+            let error = parse_mount(&args).err().unwrap();
+            assert_eq!(error.to_string(), "stdio:// requires -- PROGRAM [ARGS...]");
+        }
+    }
+
+    #[test]
+    fn legacy_mount_rejects_program_for_http() {
+        let args = ["https://example.com/mcp", "/mount", "--", "fixture"].map(OsString::from);
+        let error = parse_mount(&args).err().unwrap();
+        assert_eq!(error.to_string(), "-- is only valid for stdio://");
     }
 
     #[test]
