@@ -6,12 +6,15 @@ mod shim;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn main() -> ExitCode {
+    use std::io::Write;
+
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     match mcpfs::run_helper(&args) {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,
         Err(error) => {
-            eprintln!("mcpfs: {error:#}");
+            // stderr may share a pipe with stdout that the reader has closed.
+            let _ = writeln!(std::io::stderr().lock(), "mcpfs: {error:#}");
             ExitCode::FAILURE
         }
     }

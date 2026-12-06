@@ -192,6 +192,7 @@ pub fn write_result(bytes: &[u8], pretty: bool, status: i32, mut out: impl Write
     if status == RUN_TEXT {
         let text: String = serde_json::from_slice(bytes).context("invalid text tool result")?;
         out.write_all(text.as_bytes())?;
+        out.flush()?;
         return Ok(true);
     }
     let success = match status {
@@ -203,6 +204,7 @@ pub fn write_result(bytes: &[u8], pretty: bool, status: i32, mut out: impl Write
         // A daemon that reports status has already serialized compact JSON.
         out.write_all(bytes)?;
         out.write_all(b"\n")?;
+        out.flush()?;
         return Ok(success);
     }
     let result: Value = serde_json::from_slice(bytes).context("invalid tool result")?;
@@ -215,12 +217,43 @@ pub fn write_result(bytes: &[u8], pretty: bool, status: i32, mut out: impl Write
         serde_json::to_writer(&mut out, &result)?;
     }
     out.write_all(b"\n")?;
+    out.flush()?;
     Ok(success.unwrap_or_else(|| result["isError"] != true && result.get("error").is_none()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn buffered_output_reports_a_broken_pipe() {
+        use std::io;
+
+        struct BrokenPipe;
+
+        impl Write for BrokenPipe {
+            fn write(&mut self, _bytes: &[u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        for (input, pretty, status) in [
+            (br#""short text""#.as_slice(), false, RUN_TEXT),
+            (b"{}", false, RUN_SUCCEEDED),
+            (b"{}", true, RUN_SUCCEEDED),
+        ] {
+            let output = io::BufWriter::new(BrokenPipe);
+            let result = write_result(input, pretty, status, output).unwrap_err();
+            assert_eq!(
+                result.downcast_ref::<io::Error>().unwrap().kind(),
+                io::ErrorKind::BrokenPipe
+            );
+        }
+    }
 
     #[test]
     fn compact_and_pretty_json_preserve_newlines_inside_strings() {

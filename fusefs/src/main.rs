@@ -66,11 +66,14 @@ fn run() -> Result<bool> {
 
 #[cfg(target_os = "linux")]
 fn main() -> ExitCode {
+    use std::io::Write;
+
     match run() {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,
         Err(e) => {
-            eprintln!("mcpfs-fusefs: {e:#}");
+            // As a tool helper, stderr may share a pipe with stdout that the reader has closed.
+            let _ = writeln!(std::io::stderr().lock(), "mcpfs-fusefs: {e:#}");
             ExitCode::FAILURE
         }
     }
