@@ -321,13 +321,17 @@ impl Adapter {
     }
 
     async fn snapshot(&self, ino: u64, read: bool) -> Result<SnapshotReply<Snapshot>, nfsstat3> {
-        let request_timeout = self.vfs.request_timeout(ino).map_err(filesystem_error)?;
-        let hold_until = Instant::now() + HOLD.min(request_timeout);
+        let request_timeout = self
+            .vfs
+            .fetch_request_timeout(ino)
+            .map_err(filesystem_error)?;
+        let cap = |window: Duration| request_timeout.map_or(window, |timeout| window.min(timeout));
+        let hold_until = Instant::now() + cap(HOLD);
         let mut stop = self.stopping.subscribe();
         if *stop.borrow() {
             return Err(NFS3ERR_IO);
         }
-        let resource = self.is_resource(ino)?;
+        let resource = request_timeout.is_some();
         let slot = {
             let mut snapshots = self.snapshots.lock().unwrap();
             let now = Instant::now();
@@ -355,7 +359,7 @@ impl Adapter {
                     return slot.reply(result);
                 }
             } else if existing.is_none() || state.result.is_some() {
-                let deadline = now + FETCH_WINDOW.min(request_timeout);
+                let deadline = now + cap(FETCH_WINDOW);
                 let fetch = if resource {
                     Some(
                         self.fetches
@@ -774,6 +778,42 @@ fn nfs_time(time: SystemTime) -> nfstime3 {
 mod tests {
     use super::*;
     use tokio::sync::oneshot;
+
+    #[tokio::test]
+    async fn local_scripts_ignore_the_first_servers_fetch_timeout() {
+        let fixture =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/mcp_server.py");
+        let mut args = [
+            "/mount",
+            "--server",
+            "fixture",
+            "stdio://",
+            "--request-timeout",
+            "0.000000001",
+            "--command",
+            "python3",
+        ]
+        .map(std::ffi::OsString::from)
+        .to_vec();
+        args.push(fixture.into());
+        let (_, servers, timeout) = mcpfs_vfs::parse_mount(&args).unwrap();
+        let mut options = mcpfs_vfs::MountOptions::posix("mcpfs");
+        options.request_timeout = timeout;
+        let (vfs, sessions) = Vfs::connect(servers, options, None).await.unwrap();
+        let adapter = Adapter::new(vfs).unwrap();
+
+        let search = adapter.lookup_id(ROOT, b"search").await.unwrap();
+        let server = adapter.lookup_id(ROOT, b"fixture").await.unwrap();
+        let tools = adapter.lookup_id(server, b"tools").await.unwrap();
+        let tool = adapter.lookup_id(tools, b"do_stuff").await.unwrap();
+        for id in [search, tool] {
+            let (_, bytes, eof) = adapter.read_id(id, 0, MAX_READ).await.unwrap();
+            assert!(bytes.starts_with(b"#!/bin/bash\n"));
+            assert!(eof);
+        }
+        adapter.shutdown();
+        sessions.shutdown().await.unwrap();
+    }
 
     fn pending(start: Instant) -> SlotState<u32> {
         SlotState {

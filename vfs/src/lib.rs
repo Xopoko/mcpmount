@@ -390,10 +390,12 @@ impl Vfs {
         self.tree.node(ino).ok_or(FsError::NotFound)
     }
 
-    /// Return the effective request timeout for the server that provides this inode.
+    /// Return the server's request timeout for content fetched over MCP.
     #[cfg(target_os = "macos")]
-    pub fn request_timeout(&self, ino: u64) -> Result<Duration, FsError> {
-        Ok(self.backends[self.node(ino)?.server].request_timeout)
+    pub fn fetch_request_timeout(&self, ino: u64) -> Result<Option<Duration>, FsError> {
+        let node = self.node(ino)?;
+        Ok(matches!(node.entry.kind, Kind::Resource(_))
+            .then(|| self.backends[node.server].request_timeout))
     }
 
     pub fn lookup(&self, parent: u64, name: &OsStr) -> Result<Attr, FsError> {
