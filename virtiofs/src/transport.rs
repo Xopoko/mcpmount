@@ -1,9 +1,11 @@
+// Modified in mcpmount, a project based on openai/mcpfs.
 use std::io::{self, Read, Write};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, anyhow};
 use fuse_backend_rs::abi::fuse_abi::{
-    BatchForgetIn, ForgetOne, InHeader, IoctlIn, IoctlOut, Opcode, OpenIn, OpenOut, OutHeader,
+    BatchForgetIn, ForgetOne, InHeader, IoctlFlags, IoctlIn, IoctlOut, Opcode, OpenIn, OpenOut,
+    OutHeader,
 };
 use fuse_backend_rs::api::filesystem::FileSystem;
 use fuse_backend_rs::api::server::{MAX_BUFFER_SIZE, Server};
@@ -33,6 +35,10 @@ const QUEUES: usize = 2;
 const QUEUE_SIZE: usize = 1024;
 const IN_FLIGHT_OPENS: usize = 8;
 const IN_FLIGHT_CALLS: usize = 8;
+// Fixed-width tool ioctl frames carry no guest pointers.
+const IOCTL_ABI_FLAGS: IoctlFlags = IoctlFlags::IOCTL_COMPAT
+    .union(IoctlFlags::IOCTL_32BIT)
+    .union(IoctlFlags::IOCTL_COMPAT_X32);
 // Match the Linux fuse-backend decoder's maximum payload plus its header allowance.
 const MAX_REQUEST_BYTES: usize = MAX_BUFFER_SIZE as usize + 4096;
 type Memory = GuestMemoryAtomic<GuestMemoryMmap>;
@@ -175,6 +181,16 @@ fn batch_forget_fits(mut body: Reader<'_>) -> io::Result<bool> {
     Ok(batch.count as usize <= body.available_bytes() / size_of::<ForgetOne>())
 }
 
+fn ioctl_frame_fits(request: &IoctlIn, len: usize, available: usize) -> bool {
+    let in_size = request.in_size as usize;
+    let out_size = request.out_size as usize;
+    request.flags & !IOCTL_ABI_FLAGS.bits() == 0
+        && in_size <= FRAME
+        && out_size <= FRAME
+        && len == size_of::<InHeader>() + size_of::<IoctlIn>() + in_size
+        && available >= size_of::<OutHeader>() + size_of::<IoctlOut>() + out_size
+}
+
 impl Backend {
     fn dispatch(&self, job: &Job) -> io::Result<Dispatch> {
         let mut guest = job.reader()?;
@@ -230,20 +246,14 @@ impl Backend {
                 return job.error(&header, libc::EINVAL);
             }
             let request: IoctlIn = body.read_obj()?;
-            let in_size = request.in_size as usize;
-            let out_size = request.out_size as usize;
-            if request.flags != 0
-                || in_size > FRAME
-                || out_size > FRAME
-                || len != size_of::<InHeader>() + size_of::<IoctlIn>() + in_size
-                || available < size_of::<OutHeader>() + size_of::<IoctlOut>() + out_size
-            {
+            if !ioctl_frame_fits(&request, len, available) {
                 return job.error(&header, libc::EINVAL);
             }
+            let in_size = request.in_size as usize;
             let mut input = [0; FRAME];
             body.read_exact(&mut input[..in_size])?;
             // Take capacity before RUN seals the input so EAGAIN can be retried.
-            let slot = if request.cmd == RUN && in_size == 0 && out_size == 0 {
+            let slot = if request.cmd == RUN && in_size == 0 && request.out_size == 0 {
                 let Ok(slot) = self.calls.clone().try_acquire_owned() else {
                     return job.error(&header, libc::EAGAIN);
                 };
@@ -489,6 +499,24 @@ mod tests {
 
     fn reader(bytes: &mut [u8]) -> Reader<'_> {
         Reader::from_fuse_buffer(FuseBuf::new(bytes)).unwrap()
+    }
+
+    #[test]
+    fn x32_tool_ioctl_accepts_compat_flags_only() {
+        let mut run = IoctlIn {
+            cmd: RUN,
+            flags: (IoctlFlags::IOCTL_COMPAT
+                | IoctlFlags::IOCTL_32BIT
+                | IoctlFlags::IOCTL_COMPAT_X32)
+                .bits(),
+            ..Default::default()
+        };
+        let len = size_of::<InHeader>() + size_of::<IoctlIn>();
+        let available = size_of::<OutHeader>() + size_of::<IoctlOut>();
+        assert!(ioctl_frame_fits(&run, len, available));
+        assert!(!ioctl_frame_fits(&run, len, available - 1));
+        run.flags |= IoctlFlags::IOCTL_UNRESTRICTED.bits();
+        assert!(!ioctl_frame_fits(&run, len, available));
     }
 
     #[test]
