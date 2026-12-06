@@ -237,6 +237,9 @@ impl Handles {
                 };
             }
             resource.modified = if unchanged {
+                if resource.mime.is_none() {
+                    resource.mime = previous.mime.clone();
+                }
                 previous.modified
             } else {
                 resource
@@ -751,6 +754,42 @@ mod tests {
     use std::time::{Instant, UNIX_EPOCH};
 
     use super::*;
+
+    #[test]
+    fn unchanged_resource_keeps_last_supplied_mime() {
+        let started = Instant::now();
+        let resource = |ordinal: u64, byte, mime: Option<&str>| {
+            let age = Duration::from_secs(ordinal);
+            ObservedResource {
+                size: 1,
+                mime: mime.map(str::to_owned),
+                digest: [byte; 32],
+                fetched: FetchTime {
+                    started: started + age,
+                    timestamp: UNIX_EPOCH + age,
+                },
+                modified: UNIX_EPOCH,
+            }
+        };
+        let mut handles = Handles::default();
+        let ino = ROOT + 1;
+
+        handles.observe(ino, resource(0, 1, Some("text/plain")), true);
+        let retained_mime_bytes = handles.observed_mime_bytes;
+        handles.observe(ino, resource(1, 1, None), true);
+        assert_eq!(handles.observed[&ino].mime.as_deref(), Some("text/plain"));
+        assert_eq!(handles.observed_mime_bytes, retained_mime_bytes);
+
+        handles.observe(ino, resource(2, 1, Some("text/markdown")), true);
+        assert_eq!(
+            handles.observed[&ino].mime.as_deref(),
+            Some("text/markdown")
+        );
+
+        handles.observe(ino, resource(3, 2, None), true);
+        assert!(handles.observed[&ino].mime.is_none());
+        assert_eq!(handles.observed_mime_bytes, 0);
+    }
 
     #[test]
     fn older_fetch_cannot_rollback_resource_attributes() {
