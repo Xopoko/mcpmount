@@ -1755,9 +1755,10 @@ mod tests {
             auth_log.to_str().unwrap(),
         ])
         .await;
-        let client =
-            crate::http::BoundedHttpClient::new(Some(crate::credential::TokenCommand::new(helper)))
-                .unwrap();
+        let client = crate::http::BoundedHttpClient::new(Some(
+            crate::credential::TokenCommand::new(helper, Arc::default()),
+        ))
+        .unwrap();
         let endpoint: Arc<str> = endpoint.into();
         for expected in ["initial", "rotated"] {
             std::fs::write(&token, expected).unwrap();
@@ -1791,14 +1792,12 @@ mod tests {
         let policy = crate::helper_process::python_helper(
             dir.path(),
             r#"
-import json, os, subprocess, sys
+import json, subprocess, sys
 from pathlib import Path
 
 root = Path(__file__).parent
 call = json.load(sys.stdin)
 (root / 'input').write_text(json.dumps(call))
-if 'MCPFS_BEARER_TOKEN' in os.environ:
-    sys.exit(7)
 mode = call['arguments']['foo']
 if mode == 2:
     print('no\x07 consent\nsecond line')

@@ -7,7 +7,7 @@ use serde_json::Value;
 use tokio::sync::Mutex;
 use tokio::time::Instant;
 
-use crate::{helper_process, session::LEGACY_TOKEN_ENV};
+use crate::helper_process;
 
 const HELPER_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_LIFETIME: Duration = Duration::from_secs(300);
@@ -26,15 +26,22 @@ struct Cached {
 
 pub(crate) struct TokenCommand {
     program: PathBuf,
+    hidden_env: Arc<[String]>,
     cached: Mutex<Option<Cached>>,
 }
 
 impl TokenCommand {
-    pub(crate) fn new(program: PathBuf) -> Self {
+    pub(crate) fn new(program: PathBuf, hidden_env: Arc<[String]>) -> Self {
         Self {
             program,
+            hidden_env,
             cached: Mutex::new(None),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hidden_env(&self) -> &[String] {
+        &self.hidden_env
     }
 
     pub(crate) async fn token(&self) -> Result<Arc<str>> {
@@ -61,14 +68,9 @@ impl TokenCommand {
 
     async fn refresh(&self, cached: &mut Option<Cached>) -> Result<Arc<str>> {
         *cached = None;
-        let output = helper_process::run(
-            &self.program,
-            None,
-            &[LEGACY_TOKEN_ENV.into()],
-            HELPER_TIMEOUT,
-        )
-        .await
-        .context("running credential helper")?;
+        let output = helper_process::run(&self.program, None, &self.hidden_env, HELPER_TIMEOUT)
+            .await
+            .context("running credential helper")?;
         ensure!(
             output.status.success(),
             "credential helper exited with {}",
@@ -142,7 +144,10 @@ mod tests {
     #[tokio::test]
     async fn concurrent_rejections_share_the_same_refresh() {
         let dir = tempfile::tempdir().unwrap();
-        let command = TokenCommand::new(python_helper(dir.path(), "print('same-token')\n"));
+        let command = TokenCommand::new(
+            python_helper(dir.path(), "print('same-token')\n"),
+            Arc::default(),
+        );
         let (first, other) = tokio::join!(command.token(), command.token());
         let first = first.unwrap();
         assert!(Arc::ptr_eq(&first, &other.unwrap()));
@@ -158,10 +163,13 @@ mod tests {
     #[tokio::test]
     async fn helper_timeout_and_exit_failure_report_no_output() {
         let dir = tempfile::tempdir().unwrap();
-        let failing = TokenCommand::new(python_helper(
-            dir.path(),
-            "import sys\nprint('secret-out')\nprint('secret-err', file=sys.stderr)\nsys.exit(9)\n",
-        ));
+        let failing = TokenCommand::new(
+            python_helper(
+                dir.path(),
+                "import sys\nprint('secret-out')\nprint('secret-err', file=sys.stderr)\nsys.exit(9)\n",
+            ),
+            Arc::default(),
+        );
         let error = format!("{:#}", failing.token().await.unwrap_err());
         assert!(error.contains("credential helper exited with"), "{error}");
         assert!(!error.contains("secret"), "{error}");

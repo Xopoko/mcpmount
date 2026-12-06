@@ -1,5 +1,6 @@
 use std::io::{self, Write};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Serialize;
@@ -12,7 +13,7 @@ const MAX_REASON: usize = 512;
 
 pub(crate) struct CommandPolicy {
     program: PathBuf,
-    hidden_env: Vec<String>,
+    hidden_env: Arc<[String]>,
     server_names: Vec<Option<String>>,
 }
 
@@ -28,7 +29,7 @@ struct ToolCall<'a> {
 impl CommandPolicy {
     pub(crate) fn new(
         program: PathBuf,
-        hidden_env: Vec<String>,
+        hidden_env: Arc<[String]>,
         server_names: Vec<Option<String>>,
     ) -> Self {
         Self {
@@ -36,6 +37,11 @@ impl CommandPolicy {
             hidden_env,
             server_names,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hidden_env(&self) -> &[String] {
+        &self.hidden_env
     }
 
     pub(crate) async fn check(
@@ -127,7 +133,7 @@ mod tests {
     use crate::helper_process::python_helper;
 
     fn policy(program: PathBuf) -> CommandPolicy {
-        CommandPolicy::new(program, Vec::new(), vec![None])
+        CommandPolicy::new(program, Arc::default(), vec![None])
     }
 
     #[tokio::test]

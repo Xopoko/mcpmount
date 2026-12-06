@@ -134,3 +134,28 @@ pub(crate) fn python_helper(dir: &Path, source: &str) -> std::path::PathBuf {
         launcher
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn helper_only_inherits_environment_variables_not_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(std::env::var_os("CARGO_PKG_NAME").is_some());
+        assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some());
+        let program = python_helper(
+            dir.path(),
+            "import os\nassert 'CARGO_PKG_NAME' not in os.environ\nassert 'CARGO_MANIFEST_DIR' in os.environ\n",
+        );
+        let output = run(
+            &program,
+            None,
+            &["CARGO_PKG_NAME".into()],
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert!(output.status.success());
+    }
+}

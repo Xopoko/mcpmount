@@ -145,6 +145,25 @@ impl Server {
             Ok(None)
         }
     }
+
+    fn auth<'a>(
+        &mut self,
+        token: Option<&'a str>,
+        token_envs: Arc<[String]>,
+    ) -> Option<credential::Auth<'a>> {
+        match self.token_command.take() {
+            Some(program) => Some(credential::Auth::Command(credential::TokenCommand::new(
+                program, token_envs,
+            ))),
+            None => token.map(credential::Auth::Static),
+        }
+    }
+}
+
+fn token_environment(servers: &[Server]) -> Arc<[String]> {
+    std::iter::once(LEGACY_TOKEN_ENV.to_owned())
+        .chain(servers.iter().filter_map(|server| server.token_env.clone()))
+        .collect()
 }
 
 pub(crate) fn command_policy(servers: &[Server]) -> Option<policy::CommandPolicy> {
@@ -153,13 +172,10 @@ pub(crate) fn command_policy(servers: &[Server]) -> Option<policy::CommandPolicy
     let program = servers
         .iter()
         .find_map(|server| server.policy_command.clone())?;
-    let hidden_env = std::iter::once(LEGACY_TOKEN_ENV.to_owned())
-        .chain(servers.iter().filter_map(|server| server.token_env.clone()))
-        .collect();
     let server_names = servers.iter().map(|server| server.name.clone()).collect();
     Some(policy::CommandPolicy::new(
         program,
-        hidden_env,
+        token_environment(servers),
         server_names,
     ))
 }
@@ -278,21 +294,16 @@ struct StartupFailure {
 }
 
 async fn start_server(
-    server: Server,
+    mut server: Server,
     token: Option<String>,
-    token_envs: &[String],
+    token_envs: Arc<[String]>,
     mut cancelled: watch::Receiver<()>,
     tools: &ToolForm,
     paths: tree::Paths,
 ) -> Result<(Option<String>, tree::Tree, mcp::Session), StartupFailure> {
+    let auth = server.auth(token.as_deref(), token_envs.clone());
     let label = server.name.as_deref().unwrap_or("MCP server");
-    let auth = match server.token_command {
-        Some(program) => Some(credential::Auth::Command(credential::TokenCommand::new(
-            program,
-        ))),
-        None => token.as_deref().map(credential::Auth::Static),
-    };
-    let connect = mcp::connect(&server.uri, &server.command, auth, token_envs);
+    let connect = mcp::connect(&server.uri, &server.command, auth, &token_envs);
     let service = tokio::select! {
         biased;
         _ = cancelled.changed() => Err(anyhow!("startup cancelled")),
@@ -361,11 +372,7 @@ pub(crate) async fn start_servers(
         .iter()
         .map(Server::bearer_token)
         .collect::<Result<_>>()?;
-    // The transport also removes the legacy global key from stdio children.
-    let token_envs: Arc<[String]> = servers
-        .iter()
-        .filter_map(|server| server.token_env.clone())
-        .collect();
+    let token_envs = token_environment(&servers);
     let (cancel, cancelled) = watch::channel(());
     let mut pending = JoinSet::new();
     for (index, ((server, token), paths)) in servers.into_iter().zip(tokens).zip(paths).enumerate()
@@ -376,7 +383,7 @@ pub(crate) async fn start_servers(
         pending.spawn(async move {
             (
                 index,
-                start_server(server, token, &token_envs, cancelled, &tools, paths).await,
+                start_server(server, token, token_envs, cancelled, &tools, paths).await,
             )
         });
     }
@@ -813,5 +820,39 @@ mod tests {
                 .to_string()
                 .contains("duplicate server name")
         );
+    }
+
+    #[test]
+    fn credential_and_policy_hide_all_mount_token_variables() {
+        let args = [
+            "--policy-command",
+            "policy",
+            "/mount",
+            "--server",
+            "helper",
+            "https://example.test/helper",
+            "--bearer-token-command",
+            "credential",
+            "--server",
+            "a",
+            "https://example.test/a",
+            "--bearer-token-env",
+            "A_TOKEN",
+            "--server",
+            "b",
+            "https://example.test/b",
+            "--bearer-token-env",
+            "B_TOKEN",
+        ]
+        .map(OsString::from);
+        let (_, mut servers, _) = parse_mount(&args).unwrap();
+        let policy = command_policy(&servers).unwrap();
+        let token_envs = token_environment(&servers);
+        let Some(credential::Auth::Command(helper)) = servers[0].auth(None, token_envs) else {
+            panic!("expected a credential helper");
+        };
+        let expected = ["MCPFS_BEARER_TOKEN", "A_TOKEN", "B_TOKEN"];
+        assert_eq!(helper.hidden_env(), expected);
+        assert_eq!(policy.hidden_env(), expected);
     }
 }
