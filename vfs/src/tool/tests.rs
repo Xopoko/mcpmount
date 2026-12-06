@@ -1,3 +1,4 @@
+// Modified in mcpmount, a project based on openai/mcpfs.
 use super::*;
 use serde_json::json;
 use std::io::Write;
@@ -351,6 +352,41 @@ fn malformed_options_cannot_turn_into_another_argument() {
         let error = arguments(&desc, &args).unwrap_err();
         assert!(error.to_string().contains(message), "{args:?}: {error}");
     }
+}
+
+#[test]
+fn root_reference_exposes_its_named_properties() {
+    for reference in [
+        "#/$defs/Arguments",
+        "#/$defs/Argument%20object",
+        "#/$defs/alias",
+    ] {
+        let mut desc = descriptor();
+        let object = json!({
+            "type": "object",
+            "properties": {"name": {"type": "string"}},
+            "required": ["name"]
+        });
+        desc["inputSchema"] = json!({
+            "$ref": reference,
+            "$defs": {
+                "Arguments": object,
+                "Argument object": object,
+                "alias": {"$ref": "#/$defs/Argument%20object"}
+            }
+        });
+        assert_eq!(
+            arguments(&desc, &["--name=001"]).unwrap(),
+            json!({"name": "001"})
+        );
+        let help = String::from_utf8(shell(&desc, &["--help"]).stdout).unwrap();
+        assert!(help.contains("--name (required)  string"), "{help}");
+    }
+
+    let desc = json!({"name": "choose", "inputSchema": {
+        "$ref": "#/$defs/alias", "$defs": {"alias": {"$ref": "#"}}
+    }});
+    assert!(arguments(&desc, &["--name=001"]).is_err());
 }
 
 #[test]

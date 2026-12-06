@@ -1,5 +1,5 @@
 // Modified in mcpmount, a project based on openai/mcpfs.
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::{self, Write};
 
 use percent_encoding::percent_decode_str;
@@ -60,6 +60,16 @@ fn infer(schema: &Value, root: &Value, budget: &mut usize, work: &mut Work) -> O
     )
 }
 
+fn local_ref(schema: &Value) -> Option<&str> {
+    schema["$ref"].as_str()?.strip_prefix('#')
+}
+
+fn resolve_local_ref<'a>(root: &'a Value, fragment: &str, work: &mut Work) -> Option<&'a Value> {
+    work.charge(fragment.len())?;
+    let pointer = percent_decode_str(fragment).decode_utf8().ok()?;
+    root.pointer(&pointer)
+}
+
 fn infer_direct(
     schema: &Value,
     root: &Value,
@@ -73,10 +83,8 @@ fn infer_direct(
             types.iter().map(declared_type).collect::<Option<_>>()?
         }
         _ => {
-            if let Some(pointer) = schema["$ref"].as_str().and_then(|s| s.strip_prefix('#')) {
-                work.charge(pointer.len())?;
-                let pointer = percent_decode_str(pointer).decode_utf8().ok()?;
-                return infer(root.pointer(&pointer)?, root, budget, work);
+            if let Some(fragment) = local_ref(schema) {
+                return infer(resolve_local_ref(root, fragment, work)?, root, budget, work);
             }
             if let Some(choices) = schema["oneOf"]
                 .as_array()
@@ -105,10 +113,26 @@ fn agreed_type(mut hints: impl Iterator<Item = String>) -> Option<String> {
     hints.all(|hint| hint == first).then_some(first)
 }
 
-// Constraints in an allOf apply unconditionally. Leave alternatives, references
-// at the object level, and pattern matching to the server.
-fn clauses<'a>(schema: &'a Value, work: &mut Work) -> Option<Vec<&'a Value>> {
+// Root references and allOf apply unconditionally. Leave alternatives, references
+// inside allOf branches, and pattern matching to the server.
+fn clauses<'a>(schema: &'a Value, root: &'a Value, work: &mut Work) -> Option<Vec<&'a Value>> {
     let mut clauses = vec![schema];
+    if std::ptr::eq(schema, root) {
+        let mut visited = HashSet::new();
+        let mut current = root;
+        while let Some(fragment) = local_ref(current) {
+            let Some(target) = resolve_local_ref(root, fragment, work) else {
+                break;
+            };
+            if std::ptr::eq(target, root) || !visited.insert(std::ptr::from_ref(target)) {
+                break;
+            }
+            work.charge(1)?;
+            clauses.push(target);
+            current = target;
+        }
+        work.0?;
+    }
     let mut index = 0;
     while let Some(schema) = clauses.get(index) {
         if let Some(children) = schema["allOf"].as_array() {
@@ -177,7 +201,7 @@ pub(super) fn option_types(schema: &Value, limit: usize) -> Option<Options<'_>> 
     let mut work = Work(Some(limit));
     let composed = is_composed(schema);
     let mut fields = BTreeMap::new();
-    for (name, specs) in properties(&clauses(schema, &mut work)?, &mut work)? {
+    for (name, specs) in properties(&clauses(schema, schema, &mut work)?, &mut work)? {
         let hint = option_type(&specs, schema, composed, &mut work);
         work.0?;
         fields.insert(name, hint);
@@ -352,7 +376,7 @@ fn schema(
         line(out, indent, description)?;
     }
     work.0.ok_or(fmt::Error)?;
-    let clauses = clauses(value, work).ok_or(fmt::Error)?;
+    let clauses = clauses(value, root, work).ok_or(fmt::Error)?;
     let properties = properties(&clauses, work).ok_or(fmt::Error)?;
     let required: BTreeSet<_> = clauses
         .iter()
