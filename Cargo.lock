@@ -845,6 +845,7 @@ dependencies = [
  "base64 0.22.1",
  "futures",
  "libc",
+ "percent-encoding",
  "reqwest",
  "rmcp",
  "serde",

@@ -11,6 +11,7 @@ description = "Read-only filesystem semantics for MCP servers"
 anyhow.workspace = true
 base64.workspace = true
 futures.workspace = true
+percent-encoding.workspace = true
 reqwest = { version = "0.13.2", default-features = false, features = ["json", "stream"] }
 rmcp = { workspace = true, features = ["client", "reqwest-native-tls", "transport-streamable-http-client-reqwest", "transport-async-rw"] }
 serde.workspace = true

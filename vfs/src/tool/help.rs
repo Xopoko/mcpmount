@@ -1,6 +1,8 @@
+// Modified in mcpmount, a project based on openai/mcpfs.
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write};
 
+use percent_encoding::percent_decode_str;
 use serde_json::Value;
 
 use crate::tree::component;
@@ -73,7 +75,8 @@ fn infer_direct(
         _ => {
             if let Some(pointer) = schema["$ref"].as_str().and_then(|s| s.strip_prefix('#')) {
                 work.charge(pointer.len())?;
-                return infer(root.pointer(pointer)?, root, budget, work);
+                let pointer = percent_decode_str(pointer).decode_utf8().ok()?;
+                return infer(root.pointer(&pointer)?, root, budget, work);
             }
             if let Some(choices) = schema["oneOf"]
                 .as_array()
@@ -507,6 +510,21 @@ fn render(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_schema_references_decode_percent_escaped_fragments() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "$defs": {"display label/~1": {"type": "string"}},
+            "properties": {
+                "label": {"$ref": "#/$defs/display%20label%7E1%7E01"}
+            }
+        });
+        let options = option_types(&schema, 1024).unwrap();
+        let args = ["--fields", "label", &options.fields["label"], "001"].map(Into::into);
+        let value: Value = serde_json::from_slice(&super::super::input(&args).unwrap()).unwrap();
+        assert_eq!(value, serde_json::json!({"label": "001"}));
+    }
 
     #[test]
     fn help_preflight_counts_schema_nodes_keys_and_utf8_bytes() {
