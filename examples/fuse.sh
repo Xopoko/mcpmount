@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Modified in mcpmount, a project based on openai/mcpfs.
 
 # shellcheck source=examples/build.sh
 source "$(dirname -- "${BASH_SOURCE[0]}")/build.sh"
@@ -6,8 +7,21 @@ source "$(dirname -- "${BASH_SOURCE[0]}")/build.sh"
 # The caller supplies mount_demo and show_demo for its server configuration.
 run_fuse_demo() (
     set -euo pipefail
-    local work mount pid='' attempt
-    local driver
+    local dependency work mount pid='' attempt driver
+    if [[ $(uname -s) != Linux ]]; then
+        printf 'This demo needs Linux with FUSE support.\n' >&2
+        return 1
+    fi
+    for dependency in cargo python3 mountpoint fusermount3; do
+        if ! command -v "$dependency" >/dev/null; then
+            printf 'Missing host command %s\n' "$dependency" >&2
+            return 1
+        fi
+    done
+    if [[ ! -c /dev/fuse || ! -r /dev/fuse || ! -w /dev/fuse ]]; then
+        printf 'This demo needs read and write access to /dev/fuse.\n' >&2
+        return 1
+    fi
     driver=$(build_demo_binary mcpfs-fusefs)
     work=$(mktemp -d)
     mount=$work/mcp

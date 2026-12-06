@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Modified in mcpmount, a project based on openai/mcpfs.
 
 # shellcheck source=examples/build.sh
 source "$(dirname -- "${BASH_SOURCE[0]}")/build.sh"
@@ -53,7 +54,7 @@ run_qemu_demo() (
     local qemu=${MCPFS_DEMO_QEMU:-qemu-system-x86_64}
     local release=${MCPFS_DEMO_KERNEL_RELEASE:-$(uname -r)}
     local kernel=${MCPFS_DEMO_KERNEL:-/boot/vmlinuz-$release}
-    local dependency work guest socket pid='' attempt memory=512M
+    local dependency work guest socket pid='' attempt memory=1G
     if [[ $(uname -sm) != 'Linux x86_64' ]]; then
         printf 'This demo uses an x86-64 Linux guest on an x86-64 Linux host\n' >&2
         return 1
@@ -111,7 +112,7 @@ run_qemu_demo() (
 
     timeout --foreground --kill-after=5s 120s "$qemu" \
         -nodefaults -display none -serial stdio -monitor none -nic none -no-reboot \
-        -machine q35,accel=tcg -m "$memory" \
+        -machine q35,accel=tcg -cpu max -m "$memory" \
         -object memory-backend-memfd,id=mem,size="$memory",share=on \
         -numa node,memdev=mem \
         -chardev socket,id=vfs,path="$socket" \
