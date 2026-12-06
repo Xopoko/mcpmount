@@ -13,7 +13,7 @@ use anyhow::{Context, Result, bail, ensure};
 use mcpfs_vfs::{MountOptions, OpenLimits, Vfs, parse_mount};
 use nfs3_server::stream::NfsStreamServer;
 use tokio::net::UnixListener;
-use tokio::sync::watch;
+use tokio::sync::{Notify, oneshot, watch};
 use tokio::task::JoinSet;
 
 use self::nfs::{Adapter, NfsAdapter};
@@ -95,13 +95,18 @@ async fn mount(args: &[OsString]) -> Result<()> {
     };
 
     let (request_stop, mut stop) = watch::channel(false);
-    let mut watcher = tokio::spawn(async move {
+    let (control_result, mut control_outcome) = oneshot::channel();
+    let force_stop = Arc::new(Notify::new());
+    let force = force_stop.clone();
+    let watcher = tokio::spawn(async move {
         let result = tokio::select! {
             _ = signals.wait() => Ok(()),
             result = system::receive_stop(&control) => result.context("receiving a stop request"),
         };
+        let _ = control_result.send(result);
         request_stop.send_replace(true);
-        result
+        signals.wait().await;
+        force.notify_one();
     });
     let outcome = async {
         let Some((vfs, sessions)) =
@@ -110,24 +115,21 @@ async fn mount(args: &[OsString]) -> Result<()> {
             return Ok(());
         };
         let result = match Adapter::new(vfs, request_timeout) {
-            Ok(fs) => serve(&point, &source, nfs, Arc::new(fs), &mut stop).await,
+            Ok(fs) => serve(&point, &source, nfs, Arc::new(fs), &mut stop, &force_stop).await,
             Err(error) => Err(anyhow::anyhow!("building the NFS catalog: {error:?}")),
         };
         result.and(sessions.shutdown().await)
     }
     .await;
 
-    let control_outcome = if watcher.is_finished() {
-        (&mut watcher)
-            .await
-            .context("stop listener")
-            .and_then(|result| result)
-    } else {
-        watcher.abort();
-        let _ = watcher.await;
-        Ok(())
-    };
-    outcome.and(control_outcome)
+    watcher.abort();
+    let watcher_outcome = watcher.await;
+    if let Err(error) = watcher_outcome
+        && !error.is_cancelled()
+    {
+        return outcome.and(Err(error).context("stop listener"));
+    }
+    outcome.and(control_outcome.try_recv().unwrap_or(Ok(())))
 }
 
 async fn serve(
@@ -136,28 +138,26 @@ async fn serve(
     listener: UnixListener,
     fs: Arc<Adapter>,
     stop: &mut watch::Receiver<bool>,
+    force_stop: &Notify,
 ) -> Result<()> {
     let mut server = tokio::spawn(serve_nfs(listener, fs.clone()));
     let mut mounted = None;
+    let mut confirmed_gone = false;
     let mut listener_exited = false;
     let result = async {
-        let Some(path) = point
+        if !point
             .mount(source, stop)
             .await
             .with_context(|| format!("mounting {}", point.path().display()))?
-        else {
+        {
             return Ok(());
-        };
+        }
         let entry = mounted.insert(
             source
-                .mounted()?
+                .mounted(point)?
                 .context("NFS mount did not appear in the mount table")?,
         );
-        ensure!(
-            entry.path() == path,
-            "NFS mounted at an unexpected path {}",
-            entry.path().display()
-        );
+        point.verify_mounted_at(entry.path())?;
         let message = format!(
             "Mounted {} (PID {})",
             entry.path().display(),
@@ -166,10 +166,19 @@ async fn serve(
         report(format_args!("{message}"));
         let mut tick = tokio::time::interval(Duration::from_millis(250));
         let active = async {
+            let mut reported = false;
             loop {
                 tick.tick().await;
-                if !entry.present()? {
-                    return Ok(());
+                match entry.present() {
+                    Ok(false) => {
+                        confirmed_gone = true;
+                        return Ok(());
+                    }
+                    Err(error) if !reported => {
+                        report(format_args!("reading the mount table: {error}; will retry"));
+                        reported = true;
+                    }
+                    Ok(true) | Err(_) => {}
                 }
                 fs.expire();
             }
@@ -189,14 +198,45 @@ async fn serve(
     // Recover the exact source even if the mount helper was interrupted
     // after the kernel mounted the filesystem.
     let cleanup = async {
-        let entry = match mounted {
-            Some(mount) => Some(mount),
-            None => source.mounted()?,
-        };
-        if let Some(entry) = entry {
-            entry.unmount().await?;
+        if confirmed_gone {
+            return Ok(());
         }
-        Ok(())
+        let mut last_error = None;
+        loop {
+            let attempt = async {
+                if last_error.is_some() {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                if mounted.is_none() {
+                    mounted = source.mounted(point)?;
+                }
+                match &mut mounted {
+                    Some(entry) => entry.unmount().await,
+                    None => Ok(()),
+                }
+            };
+            let error = tokio::select! {
+                biased;
+                // A second signal stops retries, but never the first attempt.
+                _ = force_stop.notified(), if last_error.is_some() => {
+                    return Err(last_error.unwrap());
+                }
+                result = attempt => match result {
+                    Ok(()) => return Ok(()),
+                    Err(error) => error,
+                }
+            };
+            if last_error.is_none() {
+                if listener_exited {
+                    report(format_args!("{error:#}; mcpmount will retry unmounting"));
+                } else {
+                    report(format_args!(
+                        "{error:#}; the NFS server keeps running and mcpmount will retry unmounting"
+                    ));
+                }
+            }
+            last_error = Some(error);
+        }
     }
     .await;
     if !listener_exited {

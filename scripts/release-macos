@@ -49,11 +49,13 @@ export CARGO_TARGET_DIR="$work/target"
 (cd "$src" && cargo build --frozen --release --target "$target" -p mcpmount -p mcpfs)
 
 stage=$work/stage/$name
-mkdir -p "$stage/docs"
+mkdir -p "$stage/docs" "$stage/third_party/nfs3_server"
 bin=$CARGO_TARGET_DIR/$target/release
 cp "$bin/mcpmount" "$bin/mcpfs" "$src/LICENSE" "$src/NOTICE" "$src/README.md" \
   "$src/THIRD-PARTY-NOTICES.txt" "$stage/"
 cp "$src/docs/macos.md" "$stage/docs/"
+cp "$src/third_party/nfs3_server/LICENSE" "$src/third_party/nfs3_server/MODIFICATIONS.md" \
+  "$stage/third_party/nfs3_server/"
 
 for exe in "$stage/mcpmount" "$stage/mcpfs"; do
   codesign --verify "$exe"
@@ -85,4 +87,90 @@ with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as archive
         archive.writestr(info, data, compresslevel=9)
 PY
 (cd "$ready" && shasum -a 256 "$zip" >"$zip.sha256")
-mv -- "${outputs[@]/#/$ready/}" "$out/"
+
+# Publish to the exact paths without replacing files that appeared during the build.
+publish=$(mktemp -d "$out/.release-macos.XXXXXX")
+trap 'rm -rf -- "$work" "$publish"' EXIT
+cp -- "${outputs[@]/#/$ready/}" "$publish/"
+# The publisher handles HUP, INT and TERM itself and rolls back what it
+# published. A signal that arrives before its handlers are installed is
+# ignored, and publication then completes.
+trap '' HUP INT TERM
+/usr/bin/python3 -I - "$publish" "$out" "${outputs[@]}" <<'PY'
+from contextlib import ExitStack
+import errno
+import os
+from pathlib import Path
+import signal
+import sys
+
+def identity(info):
+    return info.st_dev, info.st_ino
+
+interrupted = None
+
+def interrupt(signum, frame):
+    global interrupted
+    if interrupted is None:
+        interrupted = signum
+
+def check_interrupt():
+    if interrupted is not None:
+        raise KeyboardInterrupt
+
+def publish(src, dst, opened, published):
+    check_interrupt()
+    linked = identity(src.stat())
+    try:
+        os.link(src, dst)
+    except OSError as error:
+        if os.path.lexists(dst):
+            raise FileExistsError(dst) from error
+        if error.errno not in {errno.ENOTSUP, errno.EOPNOTSUPP, errno.EPERM, errno.EXDEV, errno.ENOSYS}:
+            raise
+    else:
+        published.append((dst, linked))
+        return
+    with src.open("rb") as source:
+        output = opened.enter_context(dst.open("xb"))
+        published.append((dst, identity(os.fstat(output.fileno()))))
+        while True:
+            check_interrupt()
+            chunk = source.read(1024 * 1024)
+            if not chunk:
+                break
+            check_interrupt()
+            output.write(chunk)
+        output.flush()
+
+stage, out = map(Path, sys.argv[1:3])
+published = []
+for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+    signal.signal(sig, interrupt)
+# Record each file before reacting to a signal. Keep the copy's descriptor
+# open through rollback so its inode cannot be reused by a replacement.
+with ExitStack() as opened:
+    try:
+        for file in sys.argv[3:]:
+            dst = out / file
+            publish(stage / file, dst, opened, published)
+        check_interrupt()
+    except BaseException as error:
+        for path, original in reversed(published):
+            try:
+                if identity(path.lstat()) == original:
+                    path.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError as cleanup:
+                print(f"error: {cleanup}", file=sys.stderr)
+        if interrupted is not None:
+            sys.exit(128 + interrupted)
+        if isinstance(error, KeyboardInterrupt):
+            sys.exit(130)
+        if isinstance(error, (FileExistsError, IsADirectoryError)):
+            sys.exit(f"error: {dst} already exists")
+        if isinstance(error, OSError):
+            sys.exit(f"error: {error}")
+        raise
+PY

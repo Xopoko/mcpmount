@@ -3,6 +3,7 @@
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::thread;
@@ -70,6 +71,7 @@ fn command_output(command: &mut Command, deadline: Duration) -> Result<Output> {
     let mut stdout = tempfile::tempfile_in("/tmp")?;
     let mut stderr = tempfile::tempfile_in("/tmp")?;
     let mut child = command
+        .process_group(0)
         .stdin(Stdio::null())
         .stdout(stdout.try_clone()?)
         .stderr(stderr.try_clone()?)
@@ -80,7 +82,8 @@ fn command_output(command: &mut Command, deadline: Duration) -> Result<Output> {
         status = child.try_wait()?;
         Ok(status.is_some())
     }) {
-        let _ = child.kill();
+        // SAFETY: the command was started as the leader of its own process group.
+        unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
         return match eventually(Duration::from_secs(1), || Ok(child.try_wait()?.is_some())) {
             Ok(()) => Err(error).with_context(|| format!("waiting for {name}")),
             Err(reap) => bail!("waiting for {name}: {error}; reaping child: {reap}"),
@@ -201,7 +204,7 @@ impl RunningMount {
             .collect())
     }
 
-    fn wait_clean(&mut self) -> Result<()> {
+    fn wait_success(&mut self) -> Result<()> {
         eventually(Duration::from_secs(15), || {
             let Some(status) = self.child.try_wait()? else {
                 return Ok(false);
@@ -213,7 +216,11 @@ impl RunningMount {
             );
             Ok(true)
         })
-        .with_context(|| self.diagnostic())?;
+        .with_context(|| self.diagnostic())
+    }
+
+    fn wait_clean(&mut self) -> Result<()> {
+        self.wait_success()?;
         ensure!(!is_mounted(&self.root)?, "NFS mount remains");
         ensure!(self.runtime_dirs()?.is_empty(), "socket directory remains");
         ensure!(self.exit_marker.is_file(), "fixture did not shut down");
@@ -311,6 +318,31 @@ fn hung_command_reports_its_name() {
 }
 
 #[test]
+fn hung_pipeline_kills_both_children() -> Result<()> {
+    let temp = tempfile::tempdir_in("/tmp")?;
+    let error = command_output(
+        Command::new("/bin/sh").current_dir(temp.path()).args([
+            "-ec",
+            r#"/bin/sh -c 'echo $$ > left; exec /bin/sleep 10' |
+               /bin/sh -c 'echo $$ > right; exec /bin/sleep 10'"#,
+        ]),
+        Duration::from_secs(2),
+    )
+    .unwrap_err();
+    assert!(format!("{error:#}").contains("timed out"));
+    for side in ["left", "right"] {
+        let pid: libc::pid_t = fs::read_to_string(temp.path().join(side))?.trim().parse()?;
+        eventually(Duration::from_secs(3), || {
+            // SAFETY: signal zero checks for the recorded child without signaling it.
+            Ok(unsafe { libc::kill(pid, 0) } == -1
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH))
+        })
+        .with_context(|| format!("{side} pipeline child {pid} remains"))?;
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires live NFS mounting on macOS and python3"]
 fn mounted_filesystem_and_shutdown() -> Result<()> {
     build_helper()?;
@@ -336,12 +368,74 @@ fn mounted_filesystem_and_shutdown() -> Result<()> {
     assert!(!rejected.status.success());
     assert!(String::from_utf8_lossy(&rejected.stderr).contains("opening mountpoint directory"));
     assert!(!is_mounted(&target)?);
+    fs::write(target.join("keep"), "existing data")?;
+    let rejected = run_command(
+        Command::new(ADAPTER)
+            .args(["mount", "stdio://"])
+            .arg(&target)
+            .args(["--", "/usr/bin/false"]),
+    )?;
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("is not empty"));
+    assert_eq!(fs::read_to_string(target.join("keep"))?, "existing data");
+    assert!(!is_mounted(&target)?);
+
+    let restricted = work.join("restricted");
+    let rejected = run_command(
+        Command::new("/bin/sh")
+            .args([
+                "-ec",
+                r#"umask 0777; exec "$@""#,
+                "sh",
+                ADAPTER,
+                "mount",
+                "stdio://",
+            ])
+            .arg(&restricted)
+            .args(["--", "/usr/bin/false"]),
+    )?;
+    if restricted.exists() {
+        fs::remove_dir(&restricted)?;
+    }
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("opening mountpoint directory"));
+
+    let replacement = work.join("replace-before-mount");
+    fs::create_dir(&replacement)?;
+    struct DetachOnDrop<'a>(&'a Path);
+    impl Drop for DetachOnDrop<'_> {
+        fn drop(&mut self) {
+            let _ = force_detach(self.0);
+        }
+    }
+    let _detach = DetachOnDrop(&replacement);
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/mcp_server.py");
+    let rejected = run_command(
+        Command::new(ADAPTER)
+            .args(["mount", "stdio://"])
+            .arg(&replacement)
+            .args([
+                "--",
+                "/bin/sh",
+                "-ec",
+                r#"rmdir "$1"; mkdir "$1"; echo keep > "$1/keep"; shift; exec python3 "$@""#,
+                "sh",
+            ])
+            .arg(&replacement)
+            .arg(fixture),
+    )?;
+    assert!(!rejected.status.success());
+    assert!(!is_mounted(&replacement)?);
+    assert_eq!(fs::read_to_string(replacement.join("keep"))?, "keep\n");
+
     for (test, existing) in [
         ("pid", false),
         ("interrupt", false),
         ("external", true),
         ("hang", false),
+        ("no-search", true),
         ("rename", true),
+        ("rename-created", false),
         ("rename-held", true),
         ("case", true),
     ] {
@@ -410,11 +504,15 @@ fn mounted_filesystem_and_shutdown() -> Result<()> {
                     serde_json::from_str::<Value>(stdout(&pipeline)?)?,
                     json!({"foo": 19})
                 );
+                let held = File::open(&mount.root)?;
                 stdout(&run_command(
                     Command::new(ADAPTER)
                         .env_remove("TMPDIR")
                         .args(["unmount", &mount.child.id().to_string()]),
                 )?)?;
+                mount.wait_clean()?;
+                drop(held);
+                continue;
             }
             "interrupt" => {
                 // Holding an FD makes ordinary unmount fail and exercises MNT_FORCE.
@@ -426,18 +524,41 @@ fn mounted_filesystem_and_shutdown() -> Result<()> {
                 drop(held);
                 continue;
             }
-            "rename" | "rename-held" => {
+            "no-search" => {
+                let parent = mount.root.parent().unwrap().to_owned();
+                let permissions = fs::metadata(&parent)?.permissions();
+                fs::set_permissions(
+                    &parent,
+                    fs::Permissions::from_mode(permissions.mode() & !0o111),
+                )?;
+                let stopped = (|| {
+                    stdout(&run_command(
+                        Command::new("/bin/kill").args(["-TERM", &mount.child.id().to_string()]),
+                    )?)?;
+                    mount.wait_success()?;
+                    ensure!(!is_mounted(&mount.root)?, "NFS mount remains");
+                    Ok::<_, anyhow::Error>(())
+                })();
+                fs::set_permissions(parent, permissions)?;
+                stopped?;
+            }
+            "rename" | "rename-created" | "rename-held" => {
                 let held = (test == "rename-held")
                     .then(|| File::open(&mount.root))
                     .transpose()?;
+                let old_root = mount.root.clone();
+                let old_parent = old_root.parent().unwrap();
                 let parent = dir.join("renamed");
-                fs::rename(mount.root.parent().unwrap(), &parent)?;
+                fs::rename(old_parent, &parent)?;
                 mount.root = parent.join(mount.root.file_name().unwrap());
                 assert!(is_mounted(&mount.root)?);
+                fs::create_dir(old_parent)?;
+                fs::create_dir(&old_root)?;
                 stdout(&run_command(
-                    Command::new("/bin/kill").args(["-TERM", &mount.child.id().to_string()]),
+                    Command::new("/bin/kill").args(["-INT", &mount.child.id().to_string()]),
                 )?)?;
                 mount.wait_clean()?;
+                assert!(old_root.is_dir(), "replacement mountpoint was removed");
                 drop(held);
                 continue;
             }

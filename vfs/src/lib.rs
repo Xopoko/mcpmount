@@ -648,16 +648,18 @@ impl Vfs {
             .await
     }
 
-    /// Invoke an open tool and serialize its result directly into the supplied writer.
+    /// Serialize the result into the supplied writer. The argument reservation
+    /// follows the transport's request until the transport drops it.
     pub async fn invoke_cancellable_into<W: Write + Send + 'static>(
         &self,
         ino: u64,
         fh: u64,
         arguments: Map<String, Value>,
         cancelled: tokio::sync::oneshot::Receiver<()>,
+        reservation: Option<OwnedSemaphorePermit>,
         writer: W,
     ) -> Result<(W, Result<ToolStatus, serde_json::Error>), FsError> {
-        self.invoke_inner(ino, fh, arguments, Some(cancelled), writer)
+        self.invoke_inner(ino, fh, arguments, Some(cancelled), reservation, writer)
             .await?
             .map_err(|_| FsError::Io)
     }
@@ -677,6 +679,7 @@ impl Vfs {
                 fh,
                 arguments,
                 cancelled,
+                None,
                 Vec::with_capacity(INITIAL_OUTPUT_CAPACITY),
             )
             .await?
@@ -699,6 +702,7 @@ impl Vfs {
         fh: u64,
         arguments: Map<String, Value>,
         cancelled: Option<tokio::sync::oneshot::Receiver<()>>,
+        reservation: Option<OwnedSemaphorePermit>,
         writer: W,
     ) -> Result<Result<mcp::WrittenToolOutput<W>, tokio::task::JoinError>, FsError> {
         self.validate_tool(ino, fh)?;
@@ -713,6 +717,7 @@ impl Vfs {
             arguments,
             self.request_timeout,
             cancelled,
+            reservation,
             writer,
         )
         .await;

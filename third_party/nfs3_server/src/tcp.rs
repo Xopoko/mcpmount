@@ -1,4 +1,5 @@
 // Modified in mcpmount, from nfs3_server.
+use std::cell::RefCell;
 use std::future::poll_fn;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -7,6 +8,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use nfs3_types::nfs3::nfsstat3;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc};
@@ -50,8 +52,81 @@ pub fn generate_host_ip(hostnum: u16) -> String {
 const MAX_IN_FLIGHT: usize = 16;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+const PERMIT_TIMEOUT: Duration = Duration::from_secs(30);
 
-type Reply = (CompleteRpcMessage, OwnedSemaphorePermit);
+type DeliveryHook = Box<dyn FnOnce(bool) + Send>;
+
+struct ReplyHook {
+    status: Option<nfsstat3>,
+    callback: Option<DeliveryHook>,
+}
+
+impl ReplyHook {
+    fn finish(mut self) {
+        if let Some(hook) = self.callback.take() {
+            hook(true);
+        }
+    }
+}
+
+impl Drop for ReplyHook {
+    fn drop(&mut self) {
+        if let Some(hook) = self.callback.take() {
+            hook(false);
+        }
+    }
+}
+
+tokio::task_local! {
+    static REPLY_HOOKS: RefCell<Vec<ReplyHook>>;
+}
+
+/// Runs a callback after the current successful reply is sent, or with `false`
+/// if it is dropped or replaced by an error. Outside RPC handling, returns it.
+pub fn after_reply(hook: impl FnOnce(bool) + Send + 'static) -> Result<(), DeliveryHook> {
+    register_reply_hook(None, hook)
+}
+
+/// Tracks delivery of an NFS JUKEBOX reply, which tells the client when to retry.
+/// The callback receives `false` if that reply is dropped or has another status.
+pub fn after_jukebox_reply(hook: impl FnOnce(bool) + Send + 'static) -> Result<(), DeliveryHook> {
+    register_reply_hook(Some(nfsstat3::NFS3ERR_JUKEBOX), hook)
+}
+
+fn register_reply_hook(
+    status: Option<nfsstat3>,
+    hook: impl FnOnce(bool) + Send + 'static,
+) -> Result<(), DeliveryHook> {
+    let mut hook: Option<DeliveryHook> = Some(Box::new(hook));
+    let _ = REPLY_HOOKS.try_with(|hooks| {
+        hooks.borrow_mut().push(ReplyHook {
+            status,
+            callback: hook.take(),
+        });
+    });
+    hook.map_or(Ok(()), Err)
+}
+
+pub(crate) fn reply_hook_mark() -> usize {
+    REPLY_HOOKS
+        .try_with(|hooks| hooks.borrow().len())
+        .unwrap_or_default()
+}
+
+pub(crate) fn release_reply_hooks(mark: usize) {
+    drop(REPLY_HOOKS.try_with(|hooks| hooks.borrow_mut().split_off(mark)));
+}
+
+pub(crate) fn keep_reply_hooks(status: Option<nfsstat3>) {
+    drop(REPLY_HOOKS.try_with(|hooks| {
+        hooks
+            .borrow_mut()
+            .extract_if(.., |hook| hook.status != status)
+            .collect::<Vec<_>>()
+    }));
+}
+
+type Reply = (CompleteRpcMessage, OwnedSemaphorePermit, Vec<ReplyHook>);
 
 /// Processes an established socket. Every handler is polled inside this future,
 /// so dropping it also drops any request still reading, executing, or writing.
@@ -98,11 +173,10 @@ async fn run_requests<T: NfsFileSystem + 'static>(
             let permits = permits.clone();
             async move {
                 let Some(frame) = CompleteRpcMessage::recv(reader).await? else {
-                    return Ok::<_, io::Error>(None);
+                    return Ok::<_, anyhow::Error>(None);
                 };
-                let permit = permits
-                    .acquire_owned()
-                    .await
+                let permit = timeout(PERMIT_TIMEOUT, permits.acquire_owned())
+                    .await?
                     .expect("connection semaphore is open");
                 Ok(Some((frame, permit)))
             }
@@ -122,15 +196,19 @@ async fn run_requests<T: NfsFileSystem + 'static>(
         };
         let context = context.clone();
         let replies = replies.clone();
-        handlers.push(Box::pin(async move {
-            if let HandleResult::Reply(reply) = handle_rpc_message(context, frame).await? {
-                // Every queued reply owns a permit, so the queue has room for this one.
-                replies
-                    .try_send((reply, permit))
-                    .map_err(|_| anyhow::anyhow!("RPC reply queue unavailable"))?;
-            }
-            Ok::<_, anyhow::Error>(())
-        }));
+        handlers.push(Box::pin(REPLY_HOOKS.scope(
+            RefCell::default(),
+            async move {
+                if let HandleResult::Reply(reply) = handle_rpc_message(context, frame).await? {
+                    let hooks = REPLY_HOOKS.with(RefCell::take);
+                    // Every queued reply owns a permit, so the queue has room for this one.
+                    replies
+                        .try_send((reply, permit, hooks))
+                        .map_err(|_| anyhow::anyhow!("RPC reply queue unavailable"))?;
+                }
+                Ok::<_, anyhow::Error>(())
+            },
+        )));
     }
     while !handlers.is_empty() {
         poll_fn(|cx| poll_handler(&mut handlers, cx)).await?;
@@ -155,8 +233,11 @@ async fn write_replies(
     mut writer: impl AsyncWrite + Unpin,
     mut replies: mpsc::Receiver<Reply>,
 ) -> anyhow::Result<()> {
-    while let Some((reply, _permit)) = replies.recv().await {
+    while let Some((reply, _permit, hooks)) = replies.recv().await {
         timeout(WRITE_TIMEOUT, write_fragment(&mut writer, reply)).await??;
+        for hook in hooks {
+            hook.finish();
+        }
     }
     Ok(())
 }

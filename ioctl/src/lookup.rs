@@ -107,17 +107,27 @@ impl Arguments {
 
     pub fn parse(self, budget: &ByteBudget) -> Result<ParsedArguments, Packet> {
         let estimate = parse_allocation(self.bytes()).ok_or_else(Packet::invalid_arguments)?;
-        let permit = budget.reserve(estimate).map_err(|_| {
+        let exceeds_budget = || {
             Packet::error(
-                b"{\"error\":{\"message\":\"tool arguments exceed the mount buffer limit\"}}",
+                br#"{"error":{"message":"tool arguments exceed the mount buffer limit"}}"#,
             )
-        })?;
+        };
+        let permit = budget.reserve(estimate).map_err(|_| exceeds_budget())?;
         let value =
             serde_json::from_slice(self.bytes()).map_err(|_| Packet::invalid_arguments())?;
-        Ok(ParsedArguments {
-            value,
-            reservation: permit,
-        })
+        drop(self);
+        let reservation = match permit {
+            Some(mut permit) => {
+                let retained = retained_object(&value);
+                if retained == 0 {
+                    None
+                } else {
+                    Some(permit.split(retained).ok_or_else(exceeds_budget)?)
+                }
+            }
+            None => None,
+        };
+        Ok(ParsedArguments { value, reservation })
     }
 }
 
@@ -210,6 +220,26 @@ fn object_allocation(members: usize) -> usize {
             let internal = (leaves + 3) / 5;
             leaves * LEAF + internal * INTERNAL
         }
+    }
+}
+
+fn retained_object(value: &Map<String, Value>) -> usize {
+    object_allocation(value.len())
+        + value
+            .iter()
+            .map(|(key, value)| key.capacity() + retained_value(value))
+            .sum::<usize>()
+}
+
+fn retained_value(value: &Value) -> usize {
+    match value {
+        Value::Array(values) => {
+            values.capacity() * size_of::<Value>()
+                + values.iter().map(retained_value).sum::<usize>()
+        }
+        Value::String(value) => value.capacity(),
+        Value::Object(value) => retained_object(value),
+        Value::Null | Value::Bool(_) | Value::Number(_) => 0,
     }
 }
 
@@ -553,7 +583,7 @@ mod tests {
             ALLOCATION.set(Some(Allocation::default()));
             let result = serde_json::from_slice::<Map<String, Value>>(input.as_bytes());
             let stats = ALLOCATION.take().unwrap();
-            drop(result.unwrap());
+            let retained = retained_object(&result.unwrap());
             println!(
                 "{shape}: input {}, live {}, peak {}, estimate {estimate}",
                 input.len(),
@@ -561,6 +591,7 @@ mod tests {
                 stats.peak
             );
             assert!((stats.peak..=2 * stats.peak).contains(&estimate), "{shape}");
+            assert!((stats.live..=estimate).contains(&retained), "{shape}");
         }
     }
 
@@ -654,8 +685,12 @@ mod tests {
         let budget = ByteBudget::with_byte_limit(estimate + input.len());
         let parsed = arguments(&budget).parse(&budget).ok().unwrap();
         assert_eq!(parsed.value["array"].as_array().unwrap().len(), 8);
-        assert!(budget.reserve(input.len()).is_ok());
-        assert!(budget.reserve(input.len() + 1).is_err());
+        let retained = parsed.reservation.as_ref().unwrap().num_permits();
+        assert_eq!(retained, retained_object(&parsed.value));
+        assert!(retained < estimate);
+        let available = estimate + input.len() - retained;
+        assert!(budget.reserve(available).is_ok());
+        assert!(budget.reserve(available + 1).is_err());
         drop(parsed);
         assert!(budget.reserve(estimate + input.len()).is_ok());
     }

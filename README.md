@@ -2,7 +2,7 @@
 
 mcpmount mounts MCP servers as a read-only folder. Each tool becomes a command that you can run from a shell, pipe into `jq` or call in a loop, so an agent reads only the part of a result it needs. Resources and skills are ordinary files that you open with normal tools.
 
-On Windows it mounts natively through [WinFsp](https://winfsp.dev/), and tools are `.exe` files that run from PowerShell, cmd.exe and Git Bash. On Linux it mounts with FUSE or serves a Linux guest over vhost-user virtio-fs. macOS support is planned; see the [Roadmap](#roadmap).
+On Windows it mounts natively through [WinFsp](https://winfsp.dev/), and tools are `.exe` files that run from PowerShell, cmd.exe and Git Bash. On macOS it mounts through the NFS client built into the system, without a kernel extension or administrator rights. On Linux it mounts with FUSE or serves a Linux guest over vhost-user virtio-fs.
 
 mcpmount started as a Windows port of [openai/mcpfs](https://github.com/openai/mcpfs) and keeps its Linux adapters, invocation ABI and crate names. It is an independent project. It is not affiliated with or endorsed by OpenAI. Changes to the shared code, which also affect Linux, are listed in [Changes from upstream](#changes-from-upstream). The sections after the roadmap are adapted from the upstream documentation, where `mcpfs` names the upstream crates and commands that mcpmount keeps.
 
@@ -70,9 +70,40 @@ In cmd.exe use `tools\foo.exe`. In Git Bash use `./tools/foo.exe`. In a local te
 
 For positional JSON, PowerShell 7.3 and later with default settings accept `'{"foo":17}'`. Windows PowerShell 5.1, PowerShell 7.0 to 7.2 with default settings, and later versions with `$PSNativeCommandArgumentPassing = 'Legacy'` need the inner quotes escaped when passing the argument to a native executable, as in `& 'M:\tools\do_stuff.exe' '{\"foo\":17}'` with the test server.
 
+## macOS
+
+mcpmount mounts through the NFS client built into macOS, so it needs no kernel extension, macFUSE or administrator rights. It needs macOS 26 or later and was tested on macOS 27 on Apple silicon. Download the zip for macOS arm64 from [Releases](../../releases) with `curl -LO`, unpack it, and keep `mcpmount` and `mcpfs` in the same directory. macOS refuses to run binaries from a zip downloaded with a browser until you run `xattr -d com.apple.quarantine mcpmount mcpfs`. The commands below use the paths of a source build.
+
+To build from source, install the Xcode command line tools and stable Rust.
+
+```bash
+cargo build --locked --release -p mcpmount -p mcpfs
+target/release/mcpmount mount https://developers.openai.com/mcp ~/openai-docs
+```
+
+The mountpoint is an empty directory that you own, or a new directory that mcpmount creates and removes. The volume is read-only and the mount runs in the foreground. Press Ctrl+C to unmount. Run tools from a second terminal, as on Linux.
+
+```bash
+ls ~/openai-docs/tools
+~/openai-docs/tools/search_openai_docs --query 'Responses API streaming' --limit=1
+~/openai-docs/search 'streaming'
+```
+
+To run the mount in the background, start it with `&` and stop it with `mcpmount unmount PID` or `umount MOUNTPOINT`. This example uses the bundled test server. Run it from the repository root.
+
+```bash
+target/release/mcpmount mount stdio:// ~/mcp-demo -- python3 tests/mcp_server.py &
+pid=$!
+until [ -e ~/mcp-demo/search ]; do kill -0 "$pid" || break; sleep 0.1; done
+~/mcp-demo/tools/do_stuff --help
+target/release/mcpmount unmount "$pid"
+```
+
+Tools are the Linux Bash scripts. `mcpfs` calls them through the mounted file system itself, so they also work in sandboxes that deny network and socket access. In a local test, Codex CLI 0.174 ran them inside `codex sandbox`, which denied network access. The macOS NFS client reads a file only up to its reported size, so mcpmount reads a resource when its size is requested, and `ls`, `stat` or Finder can fetch the resources they list. After NFS answers "try again later", an accepted fetch can continue until `--request-timeout` (5 seconds by default, capped at 34 seconds including the wait for a slot). If the fetch queue is full, a later retry can start the fetch. For a server that takes about 16 seconds, use `mcpmount mount --request-timeout 25 URI MOUNTPOINT`. Names are case-sensitive and extended attributes are unavailable. [macOS design, limits and tool calls](docs/macos.md)
+
 ## Roadmap
 
-- macOS support and one `mcpmount` command on every platform.
+- One `mcpmount` command on every platform, including Linux.
 - Tool calls over a local channel that works with every mount backend, and without a mount for CI and sandboxes.
 - Servers taken from the existing configuration of Claude Code, Codex and other MCP clients.
 - OAuth sign-in for remote servers.
@@ -88,7 +119,7 @@ From the repository root on Linux, build the binaries with Rust and Cargo. The T
 cargo build --workspace --locked --release
 ```
 
-The binaries are `target/release/mcpfs-fusefs` (local mounts), `target/release/mcpfs-virtiofs` (VM backend), and `target/release/mcpfs` (guest helper). The workspace also builds `mcpmount`, which in this release mounts only on Windows and on Linux points to `mcpfs-fusefs`.
+The binaries are `target/release/mcpfs-fusefs` (local mounts), `target/release/mcpfs-virtiofs` (VM backend), and `target/release/mcpfs` (guest helper). The workspace also builds `mcpmount`, which mounts on Windows and macOS and on Linux points to `mcpfs-fusefs`.
 
 ## Examples
 
@@ -185,12 +216,12 @@ For a resource whose size is learned on open, guest programs that use `sendfile`
 - `mcpfs-fusefs` adapts the VFS to a local Linux FUSE mount.
 - `mcpfs-virtiofs` adapts the VFS to guest filesystem requests on vhost-user queues.
 - `mcpfs-vfs` owns MCP sessions, the namespace, resource and skill caches, open file handles, and tool result selection.
-- `mcpfs-ioctl` maps the VFS to the Linux tool invocation ABI used by both adapters, and to the DeviceIoControl ABI on Windows.
-- `mcpmount` (directory `mcpmount/`) adapts the VFS to a WinFsp mount on Windows.
+- `mcpfs-ioctl` maps the VFS to the Linux tool invocation ABI used by both adapters, to the DeviceIoControl ABI on Windows, and to the lookup-based call channel on macOS.
+- `mcpmount` (directory `mcpmount/`) adapts the VFS to a WinFsp mount on Windows and to an NFS mount on macOS.
 
 ## Files and names
 
-This section describes the Linux adapters. Windows escaping, metadata and limits are described in [docs/windows.md](docs/windows.md).
+This section describes the Linux adapters. Windows escaping, metadata and limits are described in [docs/windows.md](docs/windows.md), and the macOS differences in [docs/macos.md](docs/macos.md).
 
 For a server advertising `foo://a/b/c`, a `demo` skill, and a `do_stuff` tool:
 
@@ -270,7 +301,7 @@ Every tool invocation sends a separate MCP request. A tool call clears its serve
 
 ## Invocation ABI
 
-This section describes the Linux ioctl ABI. Windows uses DeviceIoControl, described in [docs/windows.md](docs/windows.md).
+This section describes the Linux ioctl ABI. Windows uses DeviceIoControl, described in [docs/windows.md](docs/windows.md). macOS uses lookups and reads on the mount, described in [docs/macos.md](docs/macos.md).
 
 Help is embedded in each script as literal data. Bash builtins handle help and split command-line options. The same local mcpfs binary encodes the values as one JSON object and opens the mounted script read-only. The daemon selects the tool by inode. Keep the binary at its original path while mounted.
 
@@ -308,9 +339,16 @@ On Windows, the same workspace commands run the portable tests. The live WinFsp 
 cargo test --locked -p mcpmount --test windows_mount -- --ignored
 ```
 
+On macOS, the workspace commands run the portable tests. The vendored NFS server is outside the workspace and has no lock file of its own, so its tests run with a separate command. The live NFS test needs Python 3 and builds `mcpfs` before the first mount.
+
+```bash
+cargo test --manifest-path third_party/nfs3_server/Cargo.toml
+cargo test --locked -p mcpmount --test macos_mount -- --ignored
+```
+
 ## Changes from upstream
 
-mcpmount 0.1.0, dated 2026-12-05, changes openai/mcpfs at commit [48b359f](https://github.com/openai/mcpfs/commit/48b359f59fb58b7d679594d42dadaa205fd2e62c) as follows.
+mcpmount 0.2.0, dated 2026-12-06, changes openai/mcpfs at commit [48b359f](https://github.com/openai/mcpfs/commit/48b359f59fb58b7d679594d42dadaa205fd2e62c) as follows.
 
 Windows only:
 
@@ -318,6 +356,15 @@ Windows only:
 - `mcpfs.exe` is the tool and search shim. Tools run through the DeviceIoControl ABI described in [docs/windows.md](docs/windows.md).
 - Names are made safe for Windows. Stdio servers are found through `PATH` and `PATHEXT` and run in a Job Object, so the whole process tree stops on unmount.
 - `scripts/release-windows` builds the Windows zip and the source zip of a release.
+- A stdio request cancelled before it was written is dropped from the write queue. A request already being written is followed by its cancellation.
+
+macOS only:
+
+- `mcpmount` mounts servers through the system NFS client. It serves a read-only NFSv3 export over a private Unix socket, as described in [docs/macos.md](docs/macos.md). `mcpmount unmount PID` stops a mount started in the background.
+- `mcpfs` calls tools through lookups and reads on the mount instead of ioctl, so the Linux tool scripts and search work unchanged.
+- The stdio transport handles cancellation as on Windows and runs the server in its own process group. Unmounting stops the processes left in that group.
+- `third_party/nfs3_server` is a modified copy of nfs3_server 0.11.1. Its changes are listed in its MODIFICATIONS.md.
+- `scripts/release-macos` builds the macOS zip of a release.
 
 Shared code, which also changes Linux:
 
@@ -328,6 +375,7 @@ Shared code, which also changes Linux:
 - `search --help` reports a failed write to stdout as an error instead of panicking. Diagnostics from the shared VFS core ignore a closed stderr; the FUSE and virtio-fs adapters print as upstream.
 - A server that declares the skills extension with empty settings mounts with `directoryRead` treated as false. Upstream panics during discovery.
 - `.gitattributes` checks out text files with LF line endings, so the bash scripts also work from a Windows checkout.
+- A resource read or tool call whose caller stops waiting, for example after an interrupted read, is cancelled as after a timeout. No cancellation is sent if the response has already arrived. The resource cache forgets a read that all its callers abandoned.
 - The test MCP server has extra modes behind explicit flags.
 
 Modified upstream source and manifest files carry a one-line notice. `Cargo.lock` is generated, and this README describes its own changes.
@@ -336,8 +384,10 @@ Modified upstream source and manifest files carry a one-line notice. `Cargo.lock
 
 Copyright (c) 2026 OpenAI. mcpfs is licensed under the [Apache License, Version 2.0](LICENSE).
 
-The changes in mcpmount, including the Windows adapter, are copyright (c) 2026 Xopoko and are licensed under the same license.
+The changes in mcpmount, including the Windows and macOS adapters, are copyright (c) 2026 Xopoko and are licensed under the same license.
 
 The Windows release executable `mcpmount.exe` statically links the [winfsp](https://crates.io/crates/winfsp) and [winfsp-sys](https://crates.io/crates/winfsp-sys) crates, which are licensed under GPL-3.0. That executable is therefore distributed under the GNU General Public License, version 3, in [LICENSE-GPL-3.0.txt](LICENSE-GPL-3.0.txt). Each [release](https://github.com/Xopoko/mcpmount/releases) offers `mcpmount-VERSION-source.zip` next to the Windows zip: the source at the release tag with every Rust dependency vendored, from which the executables are built offline as described in [Release build](docs/windows.md#release-build). `mcpmount.exe` and that source taken as a whole are distributed under GPL-3.0, and the mcpmount code in it keeps its Apache 2.0 license. Both zips include `THIRD-PARTY-NOTICES.txt` with the licenses of the Rust crates the executables are built from, and every vendored crate keeps its own license files in the source zip. The vendored `winfsp-sys` crate ships WinFsp DLLs, import libraries and headers, and that file links their WinFsp source release. `mcpfs.exe` does not link GPL code.
+
+The macOS executables link no GPL code. They include a modified copy of [nfs3_server](https://github.com/Vaiz/nfs3), licensed under the BSD 3-Clause License in [third_party/nfs3_server/LICENSE](third_party/nfs3_server/LICENSE). The macOS zip includes `THIRD-PARTY-NOTICES.txt` for the crates it is built from.
 
 WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos, [github.com/winfsp/winfsp](https://github.com/winfsp/winfsp). It is installed separately under its own license.

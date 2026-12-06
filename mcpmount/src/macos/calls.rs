@@ -291,10 +291,16 @@ async fn invoke(
     };
     let fh = opened.fh;
     let result = vfs
-        .invoke_cancellable_into(ino, fh, arguments, cancelled, OutputBuffer::new(budget))
+        .invoke_cancellable_into(
+            ino,
+            fh,
+            arguments,
+            cancelled,
+            reservation,
+            OutputBuffer::new(budget),
+        )
         .await;
     vfs.release(ino, fh);
-    drop(reservation);
     result.map_or_else(
         |_| Packet::error(UNAVAILABLE),
         |(writer, status)| writer.finish(status),

@@ -10,8 +10,9 @@ use std::time::Duration;
 
 use nfs3_types::nfs3::{
     self as nfs, ACCESS3_READ, ACCESS3args, ACCESS3res, CREATE3args, LINK3args, LOOKUP3args,
-    MKNOD3args, NFS_PROGRAM, READLINK3args, READLINK3res, createhow3, diropargs3, fattr3,
-    filename3, mknoddata3, nfs_fh3, nfspath3, nfsstat3, sattr3,
+    MKNOD3args, NFS_PROGRAM, READDIR3args, READDIR3res, READDIRPLUS3args, READDIRPLUS3res,
+    READLINK3args, READLINK3res, cookieverf3, createhow3, diropargs3, fattr3, filename3,
+    mknoddata3, nfs_fh3, nfspath3, nfsstat3, sattr3,
 };
 use nfs3_types::rpc::{
     accept_stat_data, accepted_reply, auth_stat, auth_unix, fragment_header, msg_body,
@@ -26,7 +27,10 @@ use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio::time::{self, error::Elapsed};
 
-use super::{DRAIN_TIMEOUT, MAX_IN_FLIGHT, WRITE_TIMEOUT, process_socket};
+use super::{
+    DRAIN_TIMEOUT, MAX_IN_FLIGHT, PERMIT_TIMEOUT, WRITE_TIMEOUT, after_jukebox_reply, after_reply,
+    process_socket,
+};
 use crate::context::RPCContext;
 use crate::rpcwire::messages::{CompleteRpcMessage, MAX_REQUEST_SIZE};
 use crate::transaction_tracker::TransactionTracker;
@@ -42,6 +46,8 @@ struct Probe {
     finished: AtomicUsize,
     dropped: AtomicUsize,
     getattr: AtomicUsize,
+    delivered: AtomicUsize,
+    undelivered: AtomicUsize,
 }
 
 impl Probe {
@@ -49,6 +55,24 @@ impl Probe {
         while self.started.load(SeqCst) < count {
             self.started_event.notified().await;
         }
+    }
+
+    fn track_reply(self: &Arc<Self>, weight: usize, jukebox: bool) {
+        let probe = self.clone();
+        let track = move |sent| {
+            let count = if sent {
+                &probe.delivered
+            } else {
+                &probe.undelivered
+            };
+            count.fetch_add(weight, SeqCst);
+        };
+        let registered = if jukebox {
+            after_jukebox_reply(track)
+        } else {
+            after_reply(track)
+        };
+        assert!(registered.is_ok());
     }
 }
 
@@ -60,11 +84,44 @@ impl Drop for LookupGuard<'_> {
     }
 }
 
-struct EmptyDirectory;
+struct Directory {
+    probe: Arc<Probe>,
+    index: usize,
+    fail: bool,
+}
 
-impl ReadDirPlusIterator<FileHandleU64> for EmptyDirectory {
+impl ReadDirPlusIterator<FileHandleU64> for Directory {
     async fn next(&mut self) -> NextResult<DirEntryPlus<FileHandleU64>> {
-        NextResult::Eof
+        if self.index == 2 {
+            return NextResult::Eof;
+        }
+        self.index += 1;
+        self.probe.track_reply(self.index, false);
+        if self.fail && self.index == 2 {
+            return NextResult::Err(nfsstat3::NFS3ERR_IO);
+        }
+        let id = self.index as u64;
+        NextResult::Ok(DirEntryPlus {
+            fileid: id,
+            name: b"file".as_slice().into(),
+            cookie: id,
+            name_attributes: Some(fattr3 {
+                type_: nfs::ftype3::NF3REG,
+                mode: 0o400,
+                nlink: 1,
+                uid: 42,
+                gid: 42,
+                size: id,
+                used: id,
+                rdev: nfs::specdata3::default(),
+                fsid: 0,
+                fileid: id,
+                atime: nfs::nfstime3::default(),
+                mtime: nfs::nfstime3::default(),
+                ctime: nfs::nfstime3::default(),
+            }),
+            name_handle: None,
+        })
     }
 }
 
@@ -92,6 +149,14 @@ impl NfsReadFileSystem for TestFs {
         if name.0.as_ref() == b"wait" {
             self.0.release.notified().await;
         }
+        if name.0.as_ref() == b"delivery" {
+            self.0.track_reply(1, false);
+        }
+        if name.0.as_ref() == b"retry" {
+            self.0.track_reply(1, false);
+            self.0.track_reply(2, true);
+            return Err(nfsstat3::NFS3ERR_JUKEBOX);
+        }
         self.0.finished.fetch_add(1, SeqCst);
         Ok(2.into())
     }
@@ -108,9 +173,13 @@ impl NfsReadFileSystem for TestFs {
     async fn readdirplus(
         &self,
         _: &Self::Handle,
-        _: u64,
+        cookie: u64,
     ) -> Result<impl ReadDirPlusIterator<Self::Handle>, nfsstat3> {
-        Ok(EmptyDirectory)
+        Ok(Directory {
+            probe: self.0.clone(),
+            index: 0,
+            fail: cookie != 0,
+        })
     }
 
     async fn readlink(&self, _: &Self::Handle) -> Result<nfspath3<'_>, nfsstat3> {
@@ -384,6 +453,57 @@ async fn read_only_mutations_decode_before_returning_rofs() {
 }
 
 #[tokio::test]
+async fn file_handle_limits_apply_to_both_mutation_handles() {
+    let (mut client, stream) = duplex(512);
+    let (server, _, root) = start(stream);
+    for (xid, (proc, length, second)) in (1..).zip(
+        [NFS_PROGRAM::NFSPROC3_LINK, NFS_PROGRAM::NFSPROC3_RENAME]
+            .into_iter()
+            .flat_map(|proc| {
+                [(64, false), (64, true), (65, false), (65, true)]
+                    .map(|(len, second)| (proc, len, second))
+            }),
+    ) {
+        let handle = nfs_fh3 {
+            data: Opaque::owned(vec![0; length]),
+        };
+        let directory = |dir: nfs_fh3| diropargs3 {
+            dir,
+            name: b"entry".as_slice().into(),
+        };
+        let (first, last) = if second {
+            (root.clone(), handle)
+        } else {
+            (handle, root.clone())
+        };
+        let args = if proc == NFS_PROGRAM::NFSPROC3_LINK {
+            xdr(&LINK3args {
+                file: first,
+                link: directory(last),
+            })
+        } else {
+            xdr(&nfs::RENAME3args {
+                from: directory(first),
+                to: directory(last),
+            })
+        };
+        client.write_all(&nfs_call(xid, proc, &args)).await.unwrap();
+        let response = reply(&mut client).await;
+        if length == 64 {
+            let mut body = accepted(&response, xid, &accept_stat_data::SUCCESS);
+            assert_eq!(
+                nfsstat3::unpack(&mut body).unwrap().0,
+                nfsstat3::NFS3ERR_ROFS
+            );
+        } else {
+            accepted(&response, xid, &accept_stat_data::GARBAGE_ARGS);
+        }
+    }
+    client.shutdown().await.unwrap();
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn access_reports_stale_and_readlink_skips_attributes_on_error() {
     let (mut client, stream) = duplex(512);
     let (server, probe, root) = start(stream);
@@ -461,12 +581,151 @@ async fn cancelling_serve_drops_pending_requests() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn permit_deadline_drops_handlers_when_a_buffered_request_hides_eof() {
+    let (mut client, stream) = duplex(4096);
+    let (server, probe, root) = start(stream);
+    let end = u32::try_from(MAX_IN_FLIGHT + 1).unwrap();
+    let frames: Vec<_> = (1..=end)
+        .flat_map(|xid| lookup(xid, &root, b"wait"))
+        .collect();
+    client.write_all(&frames).await.unwrap();
+    client.shutdown().await.unwrap();
+    probe.wait_started(MAX_IN_FLIGHT).await;
+    let before = time::Instant::now();
+    assert!(server.await.unwrap().unwrap_err().is::<Elapsed>());
+    assert_eq!(before.elapsed(), PERMIT_TIMEOUT);
+    assert_eq!(probe.dropped.load(SeqCst), MAX_IN_FLIGHT);
+    assert_eq!(probe.finished.load(SeqCst), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn reply_hook_runs_after_the_frame_is_written_or_dropped() {
+    for send in [true, false] {
+        let (mut client, stream) = duplex(1);
+        let (server, probe, root) = start(stream);
+        client
+            .write_all(&lookup(1, &root, b"delivery"))
+            .await
+            .unwrap();
+        let first = [client.read_u8().await.unwrap()];
+        assert_eq!(probe.delivered.load(SeqCst), 0);
+        assert_eq!(probe.undelivered.load(SeqCst), 0);
+        if send {
+            let mut reader = first.as_slice().chain(&mut client);
+            let reply = CompleteRpcMessage::recv(&mut reader)
+                .await
+                .unwrap()
+                .unwrap();
+            accepted(&reply.into_inner(), 1, &accept_stat_data::SUCCESS);
+            client.shutdown().await.unwrap();
+            server.await.unwrap().unwrap();
+        } else {
+            drop(client);
+            assert!(server.await.unwrap().is_err());
+        }
+        assert_eq!(probe.delivered.load(SeqCst), usize::from(send));
+        assert_eq!(probe.undelivered.load(SeqCst), usize::from(!send));
+    }
+}
+
+#[tokio::test]
+async fn readdir_hooks_only_deliver_attributes_in_a_successful_page() {
+    for (cookie, dircount, status, counts) in [
+        (0, 28, nfsstat3::NFS3_OK, (1, 2)),
+        (0, 0, nfsstat3::NFS3ERR_TOOSMALL, (0, 1)),
+        (1, 1000, nfsstat3::NFS3ERR_IO, (0, 3)),
+    ] {
+        let (mut client, stream) = duplex(1024);
+        let (server, probe, root) = start(stream);
+        let args = READDIRPLUS3args {
+            dir: root,
+            cookie,
+            cookieverf: cookieverf3([0; 8]),
+            dircount,
+            maxcount: 1024,
+        };
+        client
+            .write_all(&nfs_call(1, NFS_PROGRAM::NFSPROC3_READDIRPLUS, &xdr(&args)))
+            .await
+            .unwrap();
+        let response = reply(&mut client).await;
+        let mut body = accepted(&response, 1, &accept_stat_data::SUCCESS);
+        match READDIRPLUS3res::unpack(&mut body).unwrap().0 {
+            nfs::Nfs3Result::Ok(page) => {
+                assert_eq!(status, nfsstat3::NFS3_OK);
+                assert_eq!(page.reply.entries.0.len(), 1);
+                assert_eq!(page.reply.entries.0[0].cookie, 1);
+                assert!(matches!(
+                    &page.reply.entries.0[0].name_attributes,
+                    nfs::post_op_attr::Some(attr) if attr.size == 1
+                ));
+                assert!(!page.reply.eof);
+            }
+            nfs::Nfs3Result::Err((error, _)) => assert_eq!(error, status),
+        }
+        client.shutdown().await.unwrap();
+        server.await.unwrap().unwrap();
+        assert_eq!(
+            (probe.delivered.load(SeqCst), probe.undelivered.load(SeqCst)),
+            counts
+        );
+    }
+
+    let (mut client, stream) = duplex(1024);
+    let (server, probe, root) = start(stream);
+    let args = READDIR3args {
+        dir: root,
+        cookie: 0,
+        cookieverf: cookieverf3([0; 8]),
+        count: 1024,
+    };
+    client
+        .write_all(&nfs_call(1, NFS_PROGRAM::NFSPROC3_READDIR, &xdr(&args)))
+        .await
+        .unwrap();
+    let response = reply(&mut client).await;
+    let mut body = accepted(&response, 1, &accept_stat_data::SUCCESS);
+    assert_eq!(
+        READDIR3res::unpack(&mut body)
+            .unwrap()
+            .0
+            .unwrap()
+            .reply
+            .entries
+            .0
+            .len(),
+        2
+    );
+    client.shutdown().await.unwrap();
+    server.await.unwrap().unwrap();
+    assert_eq!(probe.delivered.load(SeqCst), 0);
+    assert_eq!(probe.undelivered.load(SeqCst), 3);
+}
+
+#[tokio::test]
+async fn jukebox_only_delivers_its_retry_hook() {
+    let (mut client, stream) = duplex(1024);
+    let (server, probe, root) = start(stream);
+    client.write_all(&lookup(1, &root, b"retry")).await.unwrap();
+    let response = reply(&mut client).await;
+    let mut body = accepted(&response, 1, &accept_stat_data::SUCCESS);
+    assert_eq!(
+        nfsstat3::unpack(&mut body).unwrap().0,
+        nfsstat3::NFS3ERR_JUKEBOX
+    );
+    client.shutdown().await.unwrap();
+    server.await.unwrap().unwrap();
+    assert_eq!(probe.delivered.load(SeqCst), 2);
+    assert_eq!(probe.undelivered.load(SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
 async fn stalled_writer_holds_permits_and_times_out() {
     let (mut client, stream) = duplex(1);
     let (server, probe, root) = start(stream);
     let end = u32::try_from(MAX_IN_FLIGHT + 3).unwrap();
     let frames: Vec<_> = (1..=end)
-        .flat_map(|xid| lookup(xid, &root, b"fast"))
+        .flat_map(|xid| lookup(xid, &root, b"delivery"))
         .collect();
     let sender = tokio::spawn(async move { client.write_all(&frames).await });
     probe.wait_started(MAX_IN_FLIGHT).await;
@@ -474,6 +733,8 @@ async fn stalled_writer_holds_permits_and_times_out() {
     assert_eq!(probe.started.load(SeqCst), MAX_IN_FLIGHT);
     assert!(server.await.unwrap().unwrap_err().is::<Elapsed>());
     assert_eq!(probe.started.load(SeqCst), MAX_IN_FLIGHT);
+    assert_eq!(probe.delivered.load(SeqCst), 0);
+    assert_eq!(probe.undelivered.load(SeqCst), MAX_IN_FLIGHT);
     assert!(sender.await.unwrap().is_err());
 }
 

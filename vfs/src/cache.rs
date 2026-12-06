@@ -62,6 +62,41 @@ struct State {
     pending: HashMap<Resource, Arc<OnceCell<Data>>>,
 }
 
+struct PendingRead<'a> {
+    state: &'a Mutex<State>,
+    resource: &'a Resource,
+    slot: Option<Arc<OnceCell<Data>>>,
+}
+
+impl PendingRead<'_> {
+    fn finish(&mut self, data: Option<&Data>) {
+        let Some(slot) = self.slot.take() else {
+            return;
+        };
+        let mut state = self.state.lock().unwrap();
+        // Invalidation can detach an old fetch while its waiters still use it.
+        if state
+            .pending
+            .get(self.resource)
+            .is_some_and(|current| Arc::ptr_eq(current, &slot))
+            && (data.is_some() || Arc::strong_count(&slot) == 2)
+        {
+            let (resource, _) = state.pending.remove_entry(self.resource).unwrap();
+            if let Some(data) = data {
+                state.insert(resource, data, Instant::now());
+            }
+        }
+        // Release this waiter's reference before another waiter can count it.
+        drop(slot);
+    }
+}
+
+impl Drop for PendingRead<'_> {
+    fn drop(&mut self) {
+        self.finish(None);
+    }
+}
+
 impl State {
     fn cached(&mut self, resource: &Resource, now: Instant) -> Option<Data> {
         let index = self
@@ -183,21 +218,20 @@ impl Cache {
                 slot
             }
         };
-        let result = slot.get_or_try_init(|| load).await.cloned();
-        let mut state = self.state.lock().unwrap();
-        // A write or notification can detach this fetch. On error, keep a
-        // shared slot until a waiting reader has had a chance to refill it.
-        // The table and this caller own the last two references.
-        if state
-            .pending
-            .get(resource)
-            .is_some_and(|p| Arc::ptr_eq(p, &slot))
-            && (result.is_ok() || Arc::strong_count(&slot) == 2)
-        {
-            let (resource, _) = state.pending.remove_entry(resource).unwrap();
-            if let Ok(data) = &result {
-                state.insert(resource, data, Instant::now());
-            }
+        let mut pending = PendingRead {
+            state: &self.state,
+            resource,
+            slot: Some(slot),
+        };
+        let result = pending
+            .slot
+            .as_ref()
+            .unwrap()
+            .get_or_try_init(|| load)
+            .await
+            .cloned();
+        if let Ok(data) = &result {
+            pending.finish(Some(data));
         }
         result
     }

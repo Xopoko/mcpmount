@@ -11,17 +11,20 @@ use nfs3_server::nfs3_types::nfs3::{
 };
 use nfs3_server::nfs3_types::rpc::auth_unix;
 use nfs3_server::nfs3_types::xdr_codec::Opaque;
+use nfs3_server::tcp::{after_jukebox_reply, after_reply};
 use nfs3_server::vfs::{
     DirEntryPlus, FileHandleU64, NextResult, NfsReadFileSystem, ReadDirPlusIterator, ReadResult,
 };
-use tokio::sync::{Notify, Semaphore, watch};
+use tokio::sync::{Notify, Semaphore, TryAcquireError, watch};
 
 use super::calls::{ACK_ID, Calls, DIRECTORY_ID};
 use super::ids::{Ids, ListedEntry, Listing, ROOT};
 
 const FETCH_SLOTS: usize = 6;
 const FETCH_QUEUE: usize = 24;
+const SNAPSHOT_WAITERS: usize = 6;
 const SNAPSHOT_IDLE: Duration = Duration::from_secs(1);
+const DISCLOSED_SIZE_HOLD: Duration = Duration::from_secs(2);
 const HOLD: Duration = Duration::from_secs(3);
 // With three 3-second holds and Darwin's 4, 8 and 16-second backoffs,
 // the last retry arrives around 37 seconds. Leave time to publish the result.
@@ -44,42 +47,175 @@ impl Drop for Snapshot {
 
 type FetchResult = Result<Arc<Snapshot>, nfsstat3>;
 
+struct Disclosure<T> {
+    snapshot: Arc<T>,
+    until: Instant,
+    pending: usize,
+}
+
+struct SnapshotReply<T> {
+    snapshot: Arc<T>,
+    attributes: bool,
+}
+
 struct Slot {
-    state: Mutex<SlotState<Arc<Snapshot>>>,
+    state: Mutex<SlotState<Snapshot>>,
     ready: Notify,
-    deadline: Instant,
+}
+
+impl Slot {
+    fn reply(
+        self: &Arc<Self>,
+        result: Result<SnapshotReply<Snapshot>, nfsstat3>,
+    ) -> Result<SnapshotReply<Snapshot>, nfsstat3> {
+        let reply = result?;
+        if reply.attributes {
+            self.after_disclosure(&reply.snapshot);
+        }
+        Ok(reply)
+    }
+
+    fn after_disclosure(self: &Arc<Self>, snapshot: &Arc<Snapshot>) {
+        let slot = self.clone();
+        let snapshot = snapshot.clone();
+        if let Err(hook) = after_reply(move |sent| {
+            slot.state
+                .lock()
+                .unwrap()
+                .finish_disclosure(&snapshot, Instant::now(), sent);
+            slot.ready.notify_waiters();
+        }) {
+            hook(true);
+        }
+    }
+
+    fn defer(self: &Arc<Self>, state: &mut SlotState<Snapshot>, now: Instant) -> nfsstat3 {
+        state.defer(now);
+        let slot = self.clone();
+        let _ = after_jukebox_reply(move |sent| {
+            if sent {
+                slot.state.lock().unwrap().defer(Instant::now());
+            }
+        });
+        NFS3ERR_JUKEBOX
+    }
 }
 
 struct SlotState<T> {
-    result: Option<Result<T, nfsstat3>>,
+    result: Option<Result<Arc<T>, nfsstat3>>,
     used: Instant,
     retry_until: Instant,
+    deadline: Instant,
+    // A refresh can run while Darwin still has the previously disclosed size.
+    disclosed: Option<Disclosure<T>>,
 }
 
-impl<T: Clone> SlotState<T> {
+impl<T> SlotState<T> {
     fn reusable(&self, now: Instant) -> bool {
         now < self.retry_until || now.duration_since(self.used) < SNAPSHOT_IDLE
     }
 
-    fn adopt(&mut self, now: Instant, read: bool) -> Option<Result<T, nfsstat3>> {
-        let result = self.result.clone()?;
-        if result.is_ok() && (read || now < self.retry_until) {
-            // A successful retry must leave time for ACCESS and READ.
-            self.used = now;
+    fn adopt(&mut self, now: Instant, read: bool) -> Option<Result<SnapshotReply<T>, nfsstat3>> {
+        if let Some(held) = self.held(now)
+            && !self.is_current(&held.snapshot)
+        {
+            return read.then(|| {
+                Ok(SnapshotReply {
+                    snapshot: held.snapshot.clone(),
+                    attributes: false,
+                })
+            });
         }
-        Some(result)
+        let result = self.result.clone()?;
+        match result {
+            Ok(snapshot) => {
+                if read || now < self.retry_until {
+                    // A successful retry must leave time for ACCESS and READ.
+                    self.used = now;
+                }
+                Some(Ok(SnapshotReply {
+                    snapshot: self.disclose(snapshot, now),
+                    attributes: true,
+                }))
+            }
+            Err(error) => {
+                self.retry_until = self.retry_until.min(now + SNAPSHOT_IDLE);
+                Some(Err(error))
+            }
+        }
+    }
+
+    fn held(&self, now: Instant) -> Option<&Disclosure<T>> {
+        self.disclosed
+            .as_ref()
+            .filter(|held| held.pending > 0 || now < held.until)
+    }
+
+    fn is_current(&self, snapshot: &Arc<T>) -> bool {
+        matches!(&self.result, Some(Ok(current)) if Arc::ptr_eq(current, snapshot))
+    }
+
+    fn complete(&mut self, now: Instant, result: Result<Arc<T>, nfsstat3>) {
+        self.used = self.held(now).map_or(now, |held| now.max(held.until));
+        self.result = Some(result);
+    }
+
+    fn disclose(&mut self, snapshot: Arc<T>, now: Instant) -> Arc<T> {
+        if let Some(held) = &mut self.disclosed
+            && Arc::ptr_eq(&held.snapshot, &snapshot)
+        {
+            held.pending += 1;
+        } else {
+            debug_assert!(self.held(now).is_none());
+            self.disclosed = Some(Disclosure {
+                snapshot: snapshot.clone(),
+                until: now,
+                pending: 1,
+            });
+        }
+        snapshot
+    }
+
+    fn finish_disclosure(&mut self, snapshot: &Arc<T>, now: Instant, sent: bool) {
+        let refresh_ready = self.result.is_some() && !self.is_current(snapshot);
+        if let Some(held) = &mut self.disclosed
+            && Arc::ptr_eq(&held.snapshot, snapshot)
+        {
+            held.pending -= 1;
+            if sent {
+                held.until = held.until.max(now + DISCLOSED_SIZE_HOLD);
+                if refresh_ready {
+                    self.used = self.used.max(held.until);
+                }
+            }
+        }
+    }
+
+    fn retain(&mut self, now: Instant) -> bool {
+        if self.held(now).is_none() {
+            self.disclosed = None;
+        }
+        self.disclosed.is_some() || self.reusable(now)
     }
 
     fn defer(&mut self, now: Instant) {
         self.retry_until = self.retry_until.max(now + RETRY_GRACE);
     }
 
-    fn ready_snapshot(&self, now: Instant) -> Option<T> {
-        self.result
+    fn listing_snapshot(&mut self, now: Instant) -> Option<Arc<T>> {
+        let snapshot = self
+            .result
             .as_ref()
             .and_then(|result| result.as_ref().ok())
-            .filter(|_| self.reusable(now))
-            .cloned()
+            .filter(|_| self.reusable(now))?
+            .clone();
+        if self
+            .held(now)
+            .is_some_and(|held| !Arc::ptr_eq(&held.snapshot, &snapshot))
+        {
+            return None;
+        }
+        Some(self.disclose(snapshot, now))
     }
 }
 
@@ -101,11 +237,17 @@ impl FetchQueue {
         deadline: Instant,
         fetch: F,
     ) -> Result<impl Future<Output = Result<T, nfsstat3>> + use<T, F>, nfsstat3> {
+        if Instant::now() >= deadline {
+            return Err(NFS3ERR_IO);
+        }
         let pending = self
             .admitted
             .clone()
             .try_acquire_owned()
-            .map_err(|_| NFS3ERR_IO)?;
+            .map_err(|err| match err {
+                TryAcquireError::NoPermits => NFS3ERR_JUKEBOX,
+                TryAcquireError::Closed => NFS3ERR_IO,
+            })?;
         let running = self.running.clone();
         Ok(async move {
             let _pending = pending;
@@ -136,6 +278,7 @@ pub struct Adapter {
     mounted: nfstime3,
     snapshots: Mutex<HashMap<u64, Arc<Slot>>>,
     fetches: FetchQueue,
+    snapshot_waiters: Semaphore,
     stopping: watch::Sender<bool>,
     hold: Duration,
     fetch_window: Duration,
@@ -159,6 +302,7 @@ impl Adapter {
             mounted: nfs_time(SystemTime::now()),
             snapshots: Mutex::default(),
             fetches: FetchQueue::new(FETCH_SLOTS, FETCH_QUEUE),
+            snapshot_waiters: Semaphore::new(SNAPSHOT_WAITERS),
             stopping: watch::channel(false).0,
             hold: HOLD.min(request_timeout),
             fetch_window: FETCH_WINDOW.min(request_timeout),
@@ -169,7 +313,8 @@ impl Adapter {
         self.calls.expire();
         let now = Instant::now();
         self.snapshots.lock().unwrap().retain(|_, slot| {
-            Arc::strong_count(slot) > 1 || slot.state.lock().unwrap().reusable(now)
+            let retained = slot.state.lock().unwrap().retain(now);
+            retained || Arc::strong_count(slot) > 1
         });
     }
 
@@ -179,34 +324,41 @@ impl Adapter {
         self.snapshots.lock().unwrap().clear();
     }
 
-    async fn snapshot(&self, ino: u64, read: bool) -> FetchResult {
+    async fn snapshot(&self, ino: u64, read: bool) -> Result<SnapshotReply<Snapshot>, nfsstat3> {
+        let hold_until = Instant::now() + self.hold;
         let mut stop = self.stopping.subscribe();
         if *stop.borrow() {
             return Err(NFS3ERR_IO);
         }
+        let resource = self.is_resource(ino)?;
         let slot = {
             let mut snapshots = self.snapshots.lock().unwrap();
             let now = Instant::now();
-            let pending = if let Some(slot) = snapshots.get(&ino) {
-                let mut state = slot.state.lock().unwrap();
-                match &state.result {
-                    None => Some(slot.clone()),
-                    Some(result)
-                        if state.reusable(now) || result.as_ref().is_ok_and(|s| s.immutable) =>
-                    {
-                        return state.adopt(now, read).unwrap();
-                    }
-                    Some(_) => None,
+            let existing = snapshots.get(&ino);
+            let slot = existing.cloned().unwrap_or_else(|| {
+                Arc::new(Slot {
+                    state: Mutex::new(SlotState {
+                        result: None,
+                        retry_until: now,
+                        used: now,
+                        deadline: now,
+                        disclosed: None,
+                    }),
+                    ready: Notify::new(),
+                })
+            });
+            let mut state = slot.state.lock().unwrap();
+            if read && state.held(now).is_some()
+                || state.result.as_ref().is_some_and(|result| {
+                    state.reusable(now) || result.as_ref().is_ok_and(|snapshot| snapshot.immutable)
+                })
+            {
+                if let Some(result) = state.adopt(now, read) {
+                    drop(state);
+                    return slot.reply(result);
                 }
-            } else {
-                None
-            };
-            if let Some(slot) = pending {
-                slot
-            } else {
-                snapshots.remove(&ino);
+            } else if existing.is_none() || state.result.is_some() {
                 let deadline = now + self.fetch_window;
-                let resource = self.is_resource(ino)?;
                 let fetch = if resource {
                     Some(
                         self.fetches
@@ -215,16 +367,12 @@ impl Adapter {
                 } else {
                     None
                 };
-                let slot = Arc::new(Slot {
-                    state: Mutex::new(SlotState {
-                        result: None,
-                        retry_until: now,
-                        used: now,
-                    }),
-                    ready: Notify::new(),
-                    deadline,
-                });
-                snapshots.insert(ino, slot.clone());
+                state.result = None;
+                state.retry_until = now;
+                state.deadline = deadline;
+                if existing.is_none() {
+                    snapshots.insert(ino, slot.clone());
+                }
                 let fetching = slot.clone();
                 let vfs = self.vfs.clone();
                 let mut stop = stop.clone();
@@ -240,31 +388,50 @@ impl Adapter {
                         } => result,
                     };
                     let mut state = fetching.state.lock().unwrap();
-                    state.used = Instant::now();
-                    state.result = Some(result);
+                    state.complete(Instant::now(), result);
                     fetching.ready.notify_waiters();
                 });
-                slot
             }
+            drop(state);
+            slot
         };
-        let ready = slot.ready.notified();
-        if let Some(result) = slot.state.lock().unwrap().adopt(Instant::now(), read) {
-            return result;
-        }
-        let hold_until = slot.deadline.min(Instant::now() + self.hold);
-        tokio::select! {
-            _ = stop.wait_for(|stop| *stop) => return Err(NFS3ERR_IO),
-            _ = tokio::time::timeout_at(hold_until.into(), ready) => {}
-        }
-        let now = Instant::now();
-        let mut state = slot.state.lock().unwrap();
-        if let Some(result) = state.adopt(now, read) {
-            result
-        } else if now >= slot.deadline {
-            Err(NFS3ERR_IO)
-        } else {
-            state.defer(now);
-            Err(NFS3ERR_JUKEBOX)
+        let mut permit = None;
+        loop {
+            let ready = slot.ready.notified();
+            let wake = {
+                let now = Instant::now();
+                let mut state = slot.state.lock().unwrap();
+                if let Some(result) = state.adopt(now, read) {
+                    drop(state);
+                    return slot.reply(result);
+                }
+                let wake = if state.result.is_none() && now < state.deadline {
+                    state.deadline.min(hold_until)
+                } else if let Some(held) = state.held(now) {
+                    if held.pending > 0 {
+                        hold_until
+                    } else {
+                        held.until
+                    }
+                } else {
+                    return Err(NFS3ERR_IO);
+                };
+                if now >= hold_until || wake > hold_until {
+                    return Err(slot.defer(&mut state, now));
+                }
+                if resource && permit.is_none() {
+                    let Ok(acquired) = self.snapshot_waiters.try_acquire() else {
+                        return Err(slot.defer(&mut state, now));
+                    };
+                    permit = Some(acquired);
+                }
+                wake
+            };
+            tokio::select! {
+                biased;
+                _ = stop.wait_for(|stop| *stop) => return Err(NFS3ERR_IO),
+                _ = tokio::time::timeout_at(wake.into(), ready) => {}
+            }
         }
     }
 
@@ -272,12 +439,15 @@ impl Adapter {
         if !self.is_resource(ino)? {
             return self.attrs(id, ino, None).map(Some);
         }
-        let snapshot = self.snapshots.lock().unwrap().get(&ino).and_then(|slot| {
-            let state = slot.state.lock().unwrap();
-            state.ready_snapshot(Instant::now())
-        });
+        let Some(slot) = self.snapshots.lock().unwrap().get(&ino).cloned() else {
+            return Ok(None);
+        };
+        let snapshot = slot.state.lock().unwrap().listing_snapshot(Instant::now());
         snapshot
-            .map(|snapshot| self.attrs(id, ino, Some(snapshot.fh)))
+            .map(|snapshot| {
+                slot.after_disclosure(&snapshot);
+                self.attrs(id, ino, Some(snapshot.fh))
+            })
             .transpose()
     }
 
@@ -372,34 +542,47 @@ impl Adapter {
         id: u64,
         offset: u64,
         count: u32,
-    ) -> Result<(fattr3, Vec<u8>, bool), nfsstat3> {
+    ) -> Result<(post_op_attr, Vec<u8>, bool), nfsstat3> {
         let count = count.min(MAX_READ);
-        let (attr, bytes) = if id < DIRECTORY_ID {
+        let (attr, bytes, include_attr) = if id < DIRECTORY_ID {
             let entry = self.ids.entry(id)?;
             if entry.kind == FileKind::Directory {
                 return Err(NFS3ERR_ISDIR);
             }
-            let snapshot = self.snapshot(entry.ino, true).await?;
+            let SnapshotReply {
+                snapshot,
+                attributes,
+            } = self.snapshot(entry.ino, true).await?;
             let attr = self.attrs(id, entry.ino, Some(snapshot.fh))?;
             let bytes = self
                 .vfs
                 .read(entry.ino, snapshot.fh, offset, count)
                 .map_err(filesystem_error)?;
-            (attr, bytes.as_ref().to_vec())
+            (attr, bytes.as_ref().to_vec(), attributes)
         } else if Calls::is_result(id) {
             self.calls.result(id, true, |packet| {
                 (
                     self.attributes(id, FileKind::File, packet.size(), 0o400),
                     packet.read(offset, count),
+                    true,
                 )
             })?
         } else if id == ACK_ID {
-            (self.attributes(id, FileKind::File, 0, 0o400), Vec::new())
+            (
+                self.attributes(id, FileKind::File, 0, 0o400),
+                Vec::new(),
+                true,
+            )
         } else {
             self.calls.check_dir(id)?;
             return Err(NFS3ERR_ISDIR);
         };
         let eof = offset.saturating_add(bytes.len() as u64) >= attr.size;
+        let attr = if include_attr {
+            post_op_attr::Some(attr)
+        } else {
+            post_op_attr::None
+        };
         Ok((attr, bytes, eof))
     }
 }
@@ -434,11 +617,11 @@ impl NfsReadFileSystem for NfsAdapter {
         if id < DIRECTORY_ID {
             let ino = fs.ids.entry(id)?.ino;
             let snapshot = if fs.is_resource(ino)? {
-                Some(fs.snapshot(ino, false).await?)
+                Some(fs.snapshot(ino, false).await?.snapshot.fh)
             } else {
                 None
             };
-            return fs.attrs(id, ino, snapshot.as_ref().map(|snapshot| snapshot.fh));
+            return fs.attrs(id, ino, snapshot);
         }
         if Calls::is_result(id) {
             return fs.calls.result(id, false, |packet| {
@@ -473,7 +656,6 @@ impl NfsReadFileSystem for NfsAdapter {
         self.0
             .read_id(handle.as_u64(), offset, count)
             .await
-            .map(|(attr, bytes, eof)| (post_op_attr::Some(attr), bytes, eof))
             .map_err(|error| (error, post_op_attr::None))
     }
 
@@ -596,28 +778,167 @@ mod tests {
     use super::*;
     use tokio::sync::oneshot;
 
-    #[test]
-    fn concurrent_adoption_keeps_retry_protection_and_ready_zero_size() {
-        let start = Instant::now();
-        let mut state = SlotState {
+    fn pending(start: Instant) -> SlotState<u32> {
+        SlotState {
             result: None,
             used: start,
             retry_until: start,
-        };
-        assert_eq!(state.ready_snapshot(start), None);
+            deadline: start + FETCH_WINDOW,
+            disclosed: None,
+        }
+    }
+
+    fn adopt_sent(state: &mut SlotState<u32>, now: Instant, read: bool) -> SnapshotReply<u32> {
+        let reply = state.adopt(now, read).unwrap().unwrap();
+        if reply.attributes {
+            state.finish_disclosure(&reply.snapshot, now, true);
+        }
+        reply
+    }
+
+    #[test]
+    fn successful_retry_keeps_protection_and_discloses_zero_size() {
+        let start = Instant::now();
+        let mut state = pending(start);
+        assert_eq!(state.listing_snapshot(start), None);
         state.defer(start + HOLD);
-        assert_eq!(state.ready_snapshot(start + HOLD), None);
-        state.used = start + Duration::from_secs(4);
-        state.result = Some(Ok(0));
-        assert_eq!(state.adopt(state.used, false).unwrap().ok(), Some(0));
+        assert_eq!(state.listing_snapshot(start + HOLD), None);
+        let fetched = start + Duration::from_secs(4);
+        state.complete(fetched, Ok(Arc::new(0)));
+        assert_eq!(*adopt_sent(&mut state, fetched, false).snapshot, 0);
+        let listed = start + Duration::from_secs(7);
+        let snapshot = state.listing_snapshot(listed).unwrap();
+        assert_eq!(*snapshot, 0);
+        state.finish_disclosure(&snapshot, listed, true);
+        assert_eq!(state.listing_snapshot(start + HOLD + RETRY_GRACE), None);
+    }
+
+    #[test]
+    fn getattr_waits_for_the_disclosed_size_before_adopting_a_refresh() {
+        let start = Instant::now();
+        let mut state = pending(start);
+        state.complete(start, Ok(Arc::new(60)));
+        assert_eq!(*adopt_sent(&mut state, start, false).snapshot, 60);
+        let until = start + DISCLOSED_SIZE_HOLD;
+        let fetched = start + Duration::from_millis(1100);
+        state.complete(fetched, Ok(Arc::new(3)));
+        assert!(state.adopt(fetched, false).is_none());
+        assert_eq!(*state.adopt(fetched, true).unwrap().unwrap().snapshot, 60);
+        assert!(state.reusable(until + SNAPSHOT_IDLE - Duration::from_millis(1)));
+        assert_eq!(*adopt_sent(&mut state, until, false).snapshot, 3);
+        let read = adopt_sent(&mut state, until, true);
+        assert_eq!(*read.snapshot, 3);
+        assert!(read.attributes);
+    }
+
+    #[test]
+    fn reads_renew_the_hold_only_while_the_disclosed_snapshot_is_current() {
+        let start = Instant::now();
+        let mut state = pending(start);
+        state.complete(start, Ok(Arc::new(60)));
+        adopt_sent(&mut state, start, false);
+        let reading = start + Duration::from_millis(250);
+        assert!(adopt_sent(&mut state, reading, true).attributes);
+        let until = reading + DISCLOSED_SIZE_HOLD;
+        let later = reading + Duration::from_millis(1500);
+        state.result = None;
+        let inflight = state.adopt(later, true).unwrap().unwrap();
+        assert_eq!(*inflight.snapshot, 60);
+        assert!(!inflight.attributes);
+        state.complete(later, Ok(Arc::new(3)));
+        let superseded = state.adopt(later, true).unwrap().unwrap();
+        assert_eq!(*superseded.snapshot, 60);
+        assert!(!superseded.attributes);
+        assert_eq!(state.held(later).unwrap().until, until);
+        assert_eq!(state.held(later).unwrap().pending, 0);
+        assert_eq!(*adopt_sent(&mut state, until, true).snapshot, 3);
+    }
+
+    #[test]
+    fn listings_require_a_current_reusable_snapshot() {
+        let start = Instant::now();
+        let mut state = pending(start);
+        state.complete(start, Ok(Arc::new(0)));
+        let snapshot = state.listing_snapshot(start).unwrap();
+        assert_eq!(*snapshot, 0);
+        state.finish_disclosure(&snapshot, start, true);
+        let later = start + SNAPSHOT_IDLE;
+        assert_eq!(state.listing_snapshot(later), None);
+        state.result = None;
+        assert_eq!(state.listing_snapshot(later), None);
+        state.complete(later, Ok(Arc::new(3)));
+        assert_eq!(state.listing_snapshot(later), None);
         assert_eq!(
-            state.ready_snapshot(start + Duration::from_secs(7)),
-            Some(0)
+            state.listing_snapshot(start + DISCLOSED_SIZE_HOLD),
+            Some(Arc::new(3))
         );
-        assert_eq!(state.ready_snapshot(start + HOLD + RETRY_GRACE), None);
-        state.used = start + HOLD + RETRY_GRACE;
+    }
+
+    #[test]
+    fn getattr_waits_for_the_disclosed_size_before_returning_a_fetch_error() {
+        let start = Instant::now();
+        let mut state = pending(start);
+        state.complete(start, Ok(Arc::new(60)));
+        adopt_sent(&mut state, start, false);
+        let fetched = start + SNAPSHOT_IDLE;
+        state.complete(fetched, Err(NFS3ERR_IO));
+        assert!(state.adopt(fetched, false).is_none());
+        assert!(matches!(
+            state.adopt(start + DISCLOSED_SIZE_HOLD, false),
+            Some(Err(NFS3ERR_IO))
+        ));
+    }
+
+    #[test]
+    fn delayed_reply_starts_the_hold_when_sent() {
+        let start = Instant::now();
+        let mut state = pending(start);
+        state.complete(start, Ok(Arc::new(60)));
+        let reply = state.adopt(start, false).unwrap().unwrap();
+        let sent = start + Duration::from_millis(2100);
+        state.complete(start + SNAPSHOT_IDLE, Ok(Arc::new(3)));
+        assert!(state.adopt(sent, false).is_none());
+        assert_eq!(*state.adopt(sent, true).unwrap().unwrap().snapshot, 60);
+
+        state.finish_disclosure(&reply.snapshot, sent, true);
+        let until = sent + DISCLOSED_SIZE_HOLD;
+        assert!(
+            state
+                .adopt(until - Duration::from_millis(1), false)
+                .is_none()
+        );
+        assert!(state.reusable(until));
+        assert_eq!(*adopt_sent(&mut state, until, false).snapshot, 3);
+    }
+
+    #[test]
+    fn dropped_replies_release_the_pending_hold_without_renewing_it() {
+        let start = Instant::now();
+        let mut state = pending(start);
+        state.complete(start, Ok(Arc::new(60)));
+        let first = state.adopt(start, false).unwrap().unwrap();
+        let second = state.adopt(start, true).unwrap().unwrap();
+        let now = start + DISCLOSED_SIZE_HOLD;
+        state.complete(now, Ok(Arc::new(3)));
+
+        state.finish_disclosure(&first.snapshot, now, false);
+        assert!(state.adopt(now, false).is_none());
+        state.finish_disclosure(&second.snapshot, now, false);
+        assert_eq!(*adopt_sent(&mut state, now, false).snapshot, 3);
+    }
+
+    #[test]
+    fn a_delivered_error_only_survives_the_idle_window() {
+        let start = Instant::now();
+        let mut state = pending(start);
+        state.defer(start + HOLD);
+        let now = start + Duration::from_secs(8);
+        state.used = now - SNAPSHOT_IDLE;
         state.result = Some(Err(NFS3ERR_IO));
-        assert_eq!(state.ready_snapshot(state.used), None);
+        assert_eq!(state.listing_snapshot(now), None);
+        assert!(matches!(state.adopt(now, false), Some(Err(NFS3ERR_IO))));
+        assert!(state.retain(now));
+        assert!(!state.retain(now + SNAPSHOT_IDLE));
     }
 
     #[tokio::test]
@@ -639,6 +960,10 @@ mod tests {
         let second = queue.submit(deadline, async { Ok(7) }).unwrap();
         assert!(matches!(
             queue.submit(deadline, async { Ok(()) }),
+            Err(NFS3ERR_JUKEBOX)
+        ));
+        assert!(matches!(
+            queue.submit(Instant::now(), async { Ok(()) }),
             Err(NFS3ERR_IO)
         ));
         let second = tokio::spawn(second);
@@ -646,6 +971,11 @@ mod tests {
         release.send(()).unwrap();
         assert!(first.await.unwrap().is_ok());
         assert_eq!(second.await.unwrap().ok(), Some(7));
+        queue.admitted.close();
+        assert!(matches!(
+            queue.submit(deadline, async { Ok(()) }),
+            Err(NFS3ERR_IO)
+        ));
     }
 
     #[tokio::test]

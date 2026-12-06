@@ -11,6 +11,7 @@ use crate::context::RPCContext;
 use crate::nfs_ext::{BoundedEntryPlusList, CookieVerfExt};
 use crate::rpcwire::messages::{HandleResult, IncomingRpcMessage, MAX_REPLY_SIZE, take_opaque};
 use crate::rpcwire::{decode_arguments, handle};
+use crate::tcp::{keep_reply_hooks, release_reply_hooks, reply_hook_mark};
 use crate::units::{GIBIBYTE, TEBIBYTE};
 use crate::vfs::{NextResult, NfsFileSystem, VFSCapabilities};
 
@@ -95,29 +96,53 @@ where
     }
     match proc {
         NFSPROC3_NULL => handle(context, message, nfsproc3_null).await,
-        NFSPROC3_GETATTR => handle(context, message, nfsproc3_getattr).await,
-        NFSPROC3_LOOKUP => handle(context, message, nfsproc3_lookup).await,
-        NFSPROC3_READ => handle(context, message, nfsproc3_read).await,
-        NFSPROC3_FSINFO => handle(context, message, nfsproc3_fsinfo).await,
-        NFSPROC3_ACCESS => handle(context, message, nfsproc3_access).await,
-        NFSPROC3_PATHCONF => handle(context, message, nfsproc3_pathconf).await,
-        NFSPROC3_FSSTAT => handle(context, message, nfsproc3_fsstat).await,
-        NFSPROC3_READDIR => handle(context, message, nfsproc3_readdir).await,
-        NFSPROC3_READDIRPLUS => handle(context, message, nfsproc3_readdirplus).await,
-        NFSPROC3_WRITE => handle(context, message, nfsproc3_write).await,
-        NFSPROC3_CREATE => handle(context, message, nfsproc3_create).await,
-        NFSPROC3_SETATTR => handle(context, message, nfsproc3_setattr).await,
-        NFSPROC3_REMOVE | NFSPROC3_RMDIR => handle(context, message, nfsproc3_remove).await,
-        NFSPROC3_RENAME => handle(context, message, nfsproc3_rename).await,
-        NFSPROC3_MKDIR => handle(context, message, nfsproc3_mkdir).await,
-        NFSPROC3_SYMLINK => handle(context, message, nfsproc3_symlink).await,
-        NFSPROC3_READLINK => handle(context, message, nfsproc3_readlink).await,
-        NFSPROC3_COMMIT => handle(context, message, nfsproc3_commit).await,
+        NFSPROC3_GETATTR => handle_nfs_result(context, message, nfsproc3_getattr).await,
+        NFSPROC3_LOOKUP => handle_nfs_result(context, message, nfsproc3_lookup).await,
+        NFSPROC3_READ => handle_nfs_result(context, message, nfsproc3_read).await,
+        NFSPROC3_FSINFO => handle_nfs_result(context, message, nfsproc3_fsinfo).await,
+        NFSPROC3_ACCESS => handle_nfs_result(context, message, nfsproc3_access).await,
+        NFSPROC3_PATHCONF => handle_nfs_result(context, message, nfsproc3_pathconf).await,
+        NFSPROC3_FSSTAT => handle_nfs_result(context, message, nfsproc3_fsstat).await,
+        NFSPROC3_READDIR => handle_nfs_result(context, message, nfsproc3_readdir).await,
+        NFSPROC3_READDIRPLUS => handle_nfs_result(context, message, nfsproc3_readdirplus).await,
+        NFSPROC3_WRITE => handle_nfs_result(context, message, nfsproc3_write).await,
+        NFSPROC3_CREATE => handle_nfs_result(context, message, nfsproc3_create).await,
+        NFSPROC3_SETATTR => handle_nfs_result(context, message, nfsproc3_setattr).await,
+        NFSPROC3_REMOVE | NFSPROC3_RMDIR => {
+            handle_nfs_result(context, message, nfsproc3_remove).await
+        }
+        NFSPROC3_RENAME => handle_nfs_result(context, message, nfsproc3_rename).await,
+        NFSPROC3_MKDIR => handle_nfs_result(context, message, nfsproc3_mkdir).await,
+        NFSPROC3_SYMLINK => handle_nfs_result(context, message, nfsproc3_symlink).await,
+        NFSPROC3_READLINK => handle_nfs_result(context, message, nfsproc3_readlink).await,
+        NFSPROC3_COMMIT => handle_nfs_result(context, message, nfsproc3_commit).await,
         NFSPROC3_MKNOD | NFSPROC3_LINK => {
             warn!("Unimplemented message {proc}");
             message.into_error_reply(accept_stat_data::PROC_UNAVAIL)
         }
     }
+}
+
+async fn handle_nfs_result<I, O, E, T>(
+    context: RPCContext<T>,
+    message: IncomingRpcMessage,
+    handler: impl AsyncFnOnce(RPCContext<T>, u32, I) -> Nfs3Result<O, E>,
+) -> anyhow::Result<HandleResult>
+where
+    I: Unpack,
+    O: Pack + Send + 'static,
+    E: Pack + Send + 'static,
+    T: NfsFileSystem,
+{
+    handle(context, message, async move |context, xid, args| {
+        let result = handler(context, xid, args).await;
+        keep_reply_hooks(match &result {
+            Nfs3Result::Ok(_) => None,
+            Nfs3Result::Err((status, _)) => Some(*status),
+        });
+        result
+    })
+    .await
 }
 
 #[allow(clippy::enum_glob_use)]
@@ -129,19 +154,19 @@ fn validate_opaque_arguments(proc: NFS_PROGRAM, mut input: &[u8]) -> anyhow::Res
     }
     // All non-NULL procedures start with a file handle. Check every later
     // variable-length field before handing the arguments to nfs3_types.
-    take_opaque(&mut input, usize::MAX)?;
+    take_opaque(&mut input, NFS3_FHSIZE)?;
     match proc {
         NFSPROC3_LOOKUP | NFSPROC3_CREATE | NFSPROC3_MKDIR | NFSPROC3_MKNOD | NFSPROC3_REMOVE
         | NFSPROC3_RMDIR => {
             take_opaque(&mut input, usize::MAX)?;
         }
         NFSPROC3_LINK => {
-            take_opaque(&mut input, usize::MAX)?;
+            take_opaque(&mut input, NFS3_FHSIZE)?;
             take_opaque(&mut input, usize::MAX)?;
         }
         NFSPROC3_RENAME => {
             take_opaque(&mut input, usize::MAX)?;
-            take_opaque(&mut input, usize::MAX)?;
+            take_opaque(&mut input, NFS3_FHSIZE)?;
             take_opaque(&mut input, usize::MAX)?;
         }
         NFSPROC3_SYMLINK => {
@@ -472,17 +497,20 @@ where
     // written
     let mut entries_result = BoundedEntryPlusList::new(args.dircount as usize, max_bytes_allowed);
     loop {
+        let mark = reply_hook_mark();
         match iter.next().await {
             NextResult::Ok(dir_entry_plus) => {
                 let entry = dir_entry_plus.into_entry(&context.file_handle_converter);
                 let result = entries_result.try_push(entry);
                 if result.is_err() {
+                    release_reply_hooks(mark);
                     trace!(" -- insufficient space. truncating");
                     eof = false;
                     break;
                 }
             }
             NextResult::Eof => {
+                release_reply_hooks(mark);
                 eof = true;
                 break;
             }
@@ -574,6 +602,8 @@ where
     }
     let max_bytes_allowed = count - empty_len;
 
+    // READDIR carries no attributes, so only error replies keep delivery hooks.
+    let mark = reply_hook_mark();
     let iter = context.vfs.readdir(&dirid, readdir3args.cookie).await;
     if let Err(stat) = iter {
         return READDIR3res::Err((
@@ -584,12 +614,14 @@ where
         ));
     }
 
+    release_reply_hooks(mark);
     let mut iter = iter.unwrap();
     let mut entries = BoundedList::new(max_bytes_allowed);
     let eof;
     loop {
         match iter.next().await {
             NextResult::Ok(entry) => {
+                release_reply_hooks(mark);
                 let result = entries.try_push(entry);
                 if result.is_err() {
                     trace!(" -- insufficient space. truncating");
@@ -598,6 +630,7 @@ where
                 }
             }
             NextResult::Eof => {
+                release_reply_hooks(mark);
                 eof = true;
                 break;
             }

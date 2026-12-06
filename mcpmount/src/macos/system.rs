@@ -2,11 +2,12 @@ use std::ffi::{CStr, CString};
 use std::fs::{self, File, Metadata};
 use std::io;
 use std::mem::MaybeUninit;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -15,6 +16,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::process::Command;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::watch;
+use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 const MOUNT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -58,44 +60,54 @@ fn runtime_prefix(pid: u32) -> String {
     format!("mcpmount-{pid}.")
 }
 
-fn usable_path(path: &Path) -> bool {
-    path.to_str().is_some_and(|path| {
-        path.len() <= MAX_SOCKET_PATH && !path.contains([',', '<', '>', ':', '\n', '\r'])
-    })
+fn runtime_template(base: &Path, prefix: &str) -> Result<(PathBuf, usize)> {
+    let base = base
+        .canonicalize()
+        .with_context(|| format!("resolving runtime directory {}", base.display()))?;
+    let info = base.metadata()?;
+    ensure!(
+        info.is_dir()
+            && (info.uid() == uid() || info.uid() == 0)
+            && (info.mode() & 0o022 == 0 || info.mode() & 0o1000 != 0),
+        "unsafe runtime directory {}",
+        base.display()
+    );
+    let template = base.join(format!("{prefix}XXXXXX"));
+    let control = template.join(CONTROL_SOCKET);
+    let path = control.to_str().context("Unix socket path must be UTF-8")?;
+    ensure!(
+        !path.contains([',', '<', '>', ':', '\n', '\r']),
+        "unsupported character in Unix socket path {path:?}"
+    );
+    Ok((template, path.len()))
 }
 
 pub struct RuntimeDir(PathBuf);
 
 impl RuntimeDir {
     pub fn create() -> Result<Self> {
+        Self::create_in(&std::env::temp_dir())
+    }
+
+    fn create_in(base: &Path) -> Result<Self> {
         let prefix = runtime_prefix(std::process::id());
-        for base in [std::env::temp_dir(), PathBuf::from("/tmp")] {
-            let Ok(base) = base.canonicalize() else {
-                continue;
-            };
-            let Ok(info) = base.metadata() else {
-                continue;
-            };
-            if (info.uid() != uid() && info.uid() != 0)
-                || (info.mode() & 0o022 != 0 && info.mode() & 0o1000 == 0)
-            {
-                continue;
-            }
-            let template = base.join(format!("{prefix}XXXXXX"));
-            if !usable_path(&template.join(CONTROL_SOCKET)) {
-                continue;
-            }
-            let mut template = CString::new(template.as_os_str().as_bytes())?.into_bytes_with_nul();
-            // SAFETY: mkdtemp changes the trailing six Xs of a writable C string.
-            if unsafe { libc::mkdtemp(template.as_mut_ptr().cast()) }.is_null() {
-                continue;
-            }
-            let dir = CStr::from_bytes_with_nul(&template)?.to_bytes();
-            let runtime = Self(Path::new(std::ffi::OsStr::from_bytes(dir)).to_owned());
-            fs::set_permissions(&runtime.0, fs::Permissions::from_mode(0o700))?;
-            return Ok(runtime);
+        let (mut template, mut socket_length) = runtime_template(base, &prefix)?;
+        if socket_length > MAX_SOCKET_PATH {
+            (template, socket_length) = runtime_template(Path::new("/tmp"), &prefix)?;
         }
-        bail!("could not create a private runtime directory under TMPDIR or /tmp");
+        ensure!(
+            socket_length <= MAX_SOCKET_PATH,
+            "Unix socket path is too long"
+        );
+        let mut template = CString::new(template.as_os_str().as_bytes())?.into_bytes_with_nul();
+        // SAFETY: mkdtemp changes the trailing six Xs of a writable C string.
+        if unsafe { libc::mkdtemp(template.as_mut_ptr().cast()) }.is_null() {
+            return Err(io::Error::last_os_error()).context("creating a private runtime directory");
+        }
+        let dir = CStr::from_bytes_with_nul(&template)?.to_bytes();
+        let runtime = Self(Path::new(std::ffi::OsStr::from_bytes(dir)).to_owned());
+        fs::set_permissions(&runtime.0, fs::Permissions::from_mode(0o700))?;
+        Ok(runtime)
     }
 
     pub fn nfs_path(&self) -> PathBuf {
@@ -268,8 +280,112 @@ impl Identity {
     }
 }
 
+fn descriptor_path(dir: &File) -> io::Result<PathBuf> {
+    let mut path = [0; libc::MAXPATHLEN as usize];
+    // SAFETY: F_GETPATH writes a terminated path into a MAXPATHLEN buffer.
+    unsafe {
+        if libc::fcntl(dir.as_raw_fd(), libc::F_GETPATH, path.as_mut_ptr()) == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Path::new(std::ffi::OsStr::from_bytes(
+            CStr::from_ptr(path.as_ptr()).to_bytes(),
+        ))
+        .to_owned())
+    }
+}
+
+fn directory_is_empty(dir: &File) -> io::Result<bool> {
+    let fd = dir.try_clone()?;
+    // SAFETY: fd is an open directory; fdopendir takes ownership on success.
+    let stream = unsafe { libc::fdopendir(fd.as_raw_fd()) };
+    if stream.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let _ = fd.into_raw_fd();
+    // SAFETY: stream is exclusively owned until closedir, and errno is thread-local.
+    unsafe {
+        libc::rewinddir(stream);
+        let result = loop {
+            *libc::__error() = 0;
+            let entry = libc::readdir(stream);
+            if entry.is_null() {
+                let error = *libc::__error();
+                break if error == 0 {
+                    Ok(true)
+                } else {
+                    Err(io::Error::from_raw_os_error(error))
+                };
+            }
+            if !matches!(
+                CStr::from_ptr((*entry).d_name.as_ptr()).to_bytes(),
+                b"." | b".."
+            ) {
+                break Ok(false);
+            }
+        };
+        libc::closedir(stream);
+        result
+    }
+}
+
+fn directory_is_mountpoint(dir: &File) -> io::Result<bool> {
+    #[repr(C)]
+    struct DirectoryAttrs {
+        length: u32,
+        returned: libc::attribute_set_t,
+        mount_status: u32,
+    }
+
+    let mut list = libc::attrlist {
+        bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+        reserved: 0,
+        commonattr: libc::ATTR_CMN_RETURNED_ATTRS,
+        volattr: 0,
+        dirattr: libc::ATTR_DIR_MOUNTSTATUS,
+        fileattr: 0,
+        forkattr: 0,
+    };
+    let mut attrs = MaybeUninit::<DirectoryAttrs>::zeroed();
+    // SAFETY: dir is open and both buffers match the requested Darwin attributes.
+    let result = unsafe {
+        libc::fgetattrlist(
+            dir.as_raw_fd(),
+            (&raw mut list).cast(),
+            attrs.as_mut_ptr().cast(),
+            size_of::<DirectoryAttrs>(),
+            0,
+        )
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: any fields the kernel did not return remain zeroed integers.
+    let attrs = unsafe { attrs.assume_init() };
+    Ok(attrs.length as usize == size_of::<DirectoryAttrs>()
+        && attrs.returned.dirattr & libc::ATTR_DIR_MOUNTSTATUS != 0
+        && attrs.mount_status & libc::DIR_MNTSTATUS_MNTPOINT != 0)
+}
+
+fn open_mountpoint(path: &Path) -> io::Result<File> {
+    File::options()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)
+}
+
+fn remove_created_mountpoint(path: &Path, original: &Identity) {
+    if mount_table().is_ok_and(|table| table.iter().all(|entry| entry.path != path))
+        && path
+            .symlink_metadata()
+            .is_ok_and(|info| info.is_dir() && Identity::of(&info) == *original)
+    {
+        let _ = fs::remove_dir(path);
+    }
+}
+
 pub struct Mountpoint {
     path: PathBuf,
+    dir: File,
     original: Identity,
     created: bool,
 }
@@ -297,13 +413,23 @@ impl Mountpoint {
                 return Err(error).with_context(|| format!("creating {}", path.display()));
             }
         };
-        let original = Identity::of(&path.symlink_metadata()?);
+        let checked = Identity::of(
+            &path
+                .symlink_metadata()
+                .with_context(|| format!("checking {}", path.display()))?,
+        );
+        let dir = open_mountpoint(&path)
+            .with_context(|| format!("opening mountpoint directory {}", path.display()))?;
+        let original = Identity::of(&dir.metadata()?);
+        ensure!(original == checked, "mountpoint changed during startup");
         let mut point = Self {
             path,
+            dir,
             original,
             created,
         };
-        point.path = point.validate()?;
+        point.path = descriptor_path(&point.dir).context("resolving the mountpoint path")?;
+        point.validate()?;
         Ok(point)
     }
 
@@ -311,59 +437,60 @@ impl Mountpoint {
         &self.path
     }
 
-    fn validate(&self) -> Result<PathBuf> {
+    fn validate(&self) -> Result<()> {
         ensure!(
             mount_table()?.iter().all(|entry| entry.path != self.path),
             "{} is already mounted",
             self.path.display()
         );
-        let dir = File::options()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-            .open(&self.path)
-            .with_context(|| format!("opening mountpoint directory {}", self.path.display()))?;
-        let info = dir.metadata()?;
+        let info = self.dir.metadata()?;
         ensure!(
             info.is_dir() && info.uid() == uid(),
             "mountpoint must be a directory owned by this user"
         );
         ensure!(
-            Identity::of(&info) == self.original,
+            Identity::of(&info) == self.original && descriptor_path(&self.dir)? == self.path,
             "mountpoint changed during startup"
         );
-        let mut path = [0; libc::MAXPATHLEN as usize];
-        // SAFETY: F_GETPATH writes a terminated path into a MAXPATHLEN buffer.
-        if unsafe { libc::fcntl(dir.as_raw_fd(), libc::F_GETPATH, path.as_mut_ptr()) } == -1 {
-            return Err(io::Error::last_os_error()).context("resolving the mountpoint path");
-        }
-        let path = PathBuf::from(std::ffi::OsStr::from_bytes(
-            unsafe { CStr::from_ptr(path.as_ptr()) }.to_bytes(),
-        ));
         ensure!(
-            mount_table()?.iter().all(|entry| entry.path != path),
-            "{} is already mounted",
-            path.display()
-        );
-        ensure!(
-            path.read_dir()?.next().transpose()?.is_none(),
+            directory_is_empty(&self.dir)?,
             "{} is not empty",
-            path.display()
+            self.path.display()
         );
-        Ok(path)
+        Ok(())
+    }
+
+    pub fn verify_mounted_at(&self, path: &Path) -> Result<()> {
+        let checked =
+            descriptor_path(&self.dir).context("resolving the covered mountpoint directory")?;
+        ensure!(
+            checked == path
+                && directory_is_mountpoint(&self.dir)
+                    .context("checking whether NFS covers the mountpoint directory")?,
+            "NFS mount at {} does not cover the checked directory {}",
+            path.display(),
+            checked.display()
+        );
+        Ok(())
     }
 
     pub async fn mount(
         &self,
         source: &MountSource,
         stopping: &mut watch::Receiver<bool>,
-    ) -> Result<Option<PathBuf>> {
+    ) -> Result<bool> {
         if *stopping.borrow() {
-            return Ok(None);
+            return Ok(false);
         }
-        let path = self.validate()?;
+        self.validate()?;
+        let dir = open_mountpoint(&self.path).context("reopening mountpoint before mounting")?;
+        ensure!(
+            Identity::of(&dir.metadata()?) == Identity::of(&self.dir.metadata()?),
+            "mountpoint changed during startup"
+        );
         let mut child = Command::new("/sbin/mount_nfs")
             .args(["-o", &source.options, &source.name])
-            .arg(&path)
+            .arg(&self.path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -387,7 +514,7 @@ impl Mountpoint {
                     "{status}: {}",
                     String::from_utf8_lossy(&diagnostic).trim_end()
                 );
-                Ok(Some(path))
+                Ok(true)
             }
             outcome => {
                 // Reap the helper before looking for a partially completed mount.
@@ -396,7 +523,7 @@ impl Mountpoint {
                     .await
                     .context("stopping mount_nfs timed out")??;
                 ensure!(outcome.is_none(), "mount_nfs timed out");
-                Ok(None)
+                Ok(false)
             }
         }
     }
@@ -405,13 +532,9 @@ impl Mountpoint {
 impl Drop for Mountpoint {
     fn drop(&mut self) {
         if self.created
-            && mount_table().is_ok_and(|table| table.iter().all(|entry| entry.path != self.path))
-            && self
-                .path
-                .symlink_metadata()
-                .is_ok_and(|info| info.is_dir() && Identity::of(&info) == self.original)
+            && let Ok(path) = descriptor_path(&self.dir)
         {
-            let _ = fs::remove_dir(&self.path);
+            remove_created_mountpoint(&path, &self.original);
         }
     }
 }
@@ -429,24 +552,36 @@ impl MountSource {
             name: format!("<{path}>:/"),
             options: format!("{MOUNT_OPTIONS},port={path},mountport={path}"),
             funmount: descriptor_unmount()
-                .context("macOS does not provide funmount, required to unmount safely")?,
+                .context("mcpmount requires macOS 26 or later (funmount is unavailable)")?,
         })
     }
 
-    pub fn mounted(&self) -> io::Result<Option<Mounted>> {
-        Ok(mount_table()?
+    pub fn mounted(&self, point: &Mountpoint) -> Result<Option<Mounted>> {
+        mount_table()
+            .context("reading the mount table")?
             .into_iter()
             .find(|entry| entry.kind == b"nfs" && entry.source == self.name.as_bytes())
-            .map(|entry| Mounted {
-                entry,
-                funmount: self.funmount,
-            }))
+            .map(|entry| {
+                let root = open_mount_root(&entry, &point.dir)
+                    .with_context(|| format!("opening NFS root {}", entry.path.display()))?;
+                Ok(Mounted {
+                    entry,
+                    root: Arc::new(root),
+                    funmount: self.funmount,
+                    unmounting: None,
+                    ordinary_unmount_error: None,
+                })
+            })
+            .transpose()
     }
 }
 
 pub struct Mounted {
     entry: MountEntry,
+    root: Arc<File>,
     funmount: Funmount,
+    unmounting: Option<JoinHandle<io::Result<()>>>,
+    ordinary_unmount_error: Option<anyhow::Error>,
 }
 
 impl Mounted {
@@ -466,35 +601,44 @@ impl Mounted {
         }))
     }
 
-    pub async fn unmount(&self) -> Result<()> {
-        let mut ordinary = None;
-        for force in [false, true] {
-            let Some(entry) = self.current()? else {
+    pub async fn unmount(&mut self) -> Result<()> {
+        loop {
+            if !self
+                .present()
+                .context("reading the mount table before unmounting")?
+            {
+                return Ok(());
+            }
+            let worker = self.unmounting.get_or_insert_with(|| {
+                let funmount = self.funmount;
+                let root = self.root.clone();
+                let force = self.ordinary_unmount_error.is_some();
+                tokio::task::spawn_blocking(move || unmount_fd(funmount, &root, force))
+            });
+            let joined = timeout(UNMOUNT_TIMEOUT, worker)
+                .await
+                .context("unmount timed out")?;
+            self.unmounting = None;
+            let result = joined
+                .context("unmount worker")
+                .and_then(|result| result.context("unmounting by descriptor"));
+            let Err(error) = result else {
                 return Ok(());
             };
-            let funmount = self.funmount;
-            let result = timeout(
-                UNMOUNT_TIMEOUT,
-                tokio::task::spawn_blocking(move || {
-                    unmount_fd(funmount, &entry.path, entry.fsid, force)
-                }),
-            )
-            .await
-            .context("unmount timed out")
-            .and_then(|joined| joined.context("unmount worker"))
-            .and_then(|result| result.context("unmounting by descriptor"));
-            let Some(current) = self.current()? else {
-                return Ok(());
-            };
-            if force {
+            if let Some(ordinary) = self.ordinary_unmount_error.take() {
+                let Some(current) = self
+                    .current()
+                    .context("reading the mount table after unmounting")?
+                else {
+                    return Ok(());
+                };
                 bail!(
-                    "{} is still mounted after umount ({ordinary:?}) and forced umount ({result:?})",
+                    "{} is still mounted after umount ({ordinary:#}) and forced umount ({error:#})",
                     current.path.display()
                 );
             }
-            ordinary = Some(result);
+            self.ordinary_unmount_error = Some(error);
         }
-        unreachable!()
     }
 }
 
@@ -509,22 +653,80 @@ fn descriptor_unmount() -> Option<Funmount> {
     Some(unsafe { std::mem::transmute::<*mut libc::c_void, Funmount>(symbol) })
 }
 
-fn unmount_fd(unmount: Funmount, path: &Path, fsid: Fsid, force: bool) -> io::Result<()> {
-    let root = File::options()
+fn open_mount_root(entry: &MountEntry, mountpoint: &File) -> Result<File> {
+    const FLAGS: libc::c_int = libc::O_EVTONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW;
+    let direct = File::options()
         .read(true)
-        .custom_flags(libc::O_EVTONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW)
-        .open(path)?;
+        .custom_flags(FLAGS)
+        .open(&entry.path)
+        .and_then(|root| check_mount_root(root, entry.fsid));
+    match direct {
+        Ok(root) => Ok(root),
+        Err(direct_error) => {
+            // SAFETY: mountpoint is open; lookup of "." crosses into the mounted root.
+            let fd = unsafe {
+                libc::openat(
+                    mountpoint.as_raw_fd(),
+                    c".".as_ptr(),
+                    libc::O_RDONLY | libc::O_CLOEXEC | FLAGS,
+                )
+            };
+            let root = if fd < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                // SAFETY: openat returned a new descriptor owned by this caller.
+                check_mount_root(unsafe { File::from_raw_fd(fd) }, entry.fsid)
+            };
+            root.with_context(|| {
+                format!(
+                    "absolute-path open failed: {direct_error}; opening by mountpoint descriptor"
+                )
+            })
+        }
+    }
+}
+
+fn check_mount_root(root: File, fsid: Fsid) -> io::Result<File> {
     let fd = root.as_raw_fd();
     let mut stats = MaybeUninit::<libc::statfs>::uninit();
-    // SAFETY: stats is writable and fd stays owned until unmount returns.
+    // SAFETY: stats is writable and root keeps fd open.
     if unsafe { libc::fstatfs(fd, stats.as_mut_ptr()) } != 0 {
         return Err(io::Error::last_os_error());
     }
     if unsafe { stats.assume_init().f_fsid } != fsid {
         return Err(io::Error::other("mount identity changed"));
     }
-    if unsafe { unmount(fd, if force { libc::MNT_FORCE } else { 0 }) } != 0 {
+    Ok(root)
+}
+
+fn unmount_fd(unmount: Funmount, root: &File, force: bool) -> io::Result<()> {
+    let flags = if force { libc::MNT_FORCE } else { 0 };
+    // SAFETY: root holds the descriptor of the verified NFS mount.
+    if unsafe { unmount(root.as_raw_fd(), flags) } != 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_directory_only_falls_back_for_a_long_socket_path() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let runtime = RuntimeDir::create_in(&base).unwrap();
+        assert_eq!(runtime.0.parent(), Some(base.as_path()));
+
+        let long = base.join("x".repeat(MAX_SOCKET_PATH));
+        fs::create_dir(&long).unwrap();
+        let fallback = RuntimeDir::create_in(&long).unwrap();
+        assert_eq!(fallback.0.parent(), Some(base.parent().unwrap()));
+
+        assert!(RuntimeDir::create_in(&base.join("missing")).is_err());
+        let unsafe_path = base.join("invalid,name");
+        fs::create_dir(&unsafe_path).unwrap();
+        assert!(RuntimeDir::create_in(&unsafe_path).is_err());
+    }
 }
