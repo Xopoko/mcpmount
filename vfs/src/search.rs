@@ -31,13 +31,17 @@ fn searchable(
     let mut description = attr(entry, DESCRIPTION);
     let mut displayed = path.rsplit('/').next().unwrap_or(path);
     let frontmatter;
+    let mut resource_uri = None;
     match namespace {
         "tools" if name.is_none() => return Ok(None),
         "resources" => {
             let Some(uri) = uri else {
                 return Ok(None);
             };
-            name = name.or(Some(uri));
+            if name == Some(uri) {
+                name = None;
+            }
+            resource_uri = Some(uri);
         }
         "skills" => {
             let Some(skill_root) = uri.and_then(|uri| uri.strip_suffix("/SKILL.md")) else {
@@ -59,7 +63,8 @@ fn searchable(
         }
         _ => {}
     }
-    let extra = [name.filter(|name| *name != displayed), description];
+    let extra =
+        [name, resource_uri, description].map(|text| text.filter(|text| *text != displayed));
     // Bound the temporary lowercase strings as well as the serialized index.
     let source_bytes = displayed.len() + extra.iter().flatten().map(|v| v.len()).sum::<usize>();
     ensure!(
@@ -281,6 +286,8 @@ pub fn run_index(index: &[crate::SearchRow], args: &[OsString], out: impl Write)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tree::{Paths, add_resource};
+    use serde_json::json;
 
     struct FailingOutput {
         on_write: bool,
@@ -316,5 +323,54 @@ mod tests {
             assert!(run_index(&index, &query, output(io::ErrorKind::PermissionDenied)).is_err());
             assert!(run_index(&index, &["--help".into()], output(broken_pipe)).is_err());
         }
+    }
+
+    #[test]
+    fn indexes_the_name_and_uri_of_a_relocated_resource_within_budget() {
+        let uri = "notes://team/weekly-plan";
+        let child = "notes://team/weekly-plan/draft";
+        let mut paths = Paths::for_mount(1, false).unwrap().pop().unwrap();
+        add_resource(
+            &mut paths,
+            uri,
+            Entry::resource(uri, &json!({"name": "Meeting Agenda"})),
+        )
+        .unwrap();
+        add_resource(&mut paths, child, Entry::resource(child, &Value::Null)).unwrap();
+        let tree = Tree::build(paths).unwrap();
+        let build_indexes = |budget: &CatalogBudget| -> Result<_> {
+            Ok((
+                script(Path::new("mcpfs"), &tree, budget)?,
+                descriptor(&tree, ROOT, "", budget)?,
+            ))
+        };
+        let (script, descriptor) = build_indexes(&CatalogBudget::default()).unwrap();
+
+        let relocated = "resources/notes/team/weekly-plan/~value";
+        let (_, script_searchable) = std::str::from_utf8(&script)
+            .unwrap()
+            .lines()
+            .filter(|line| line.starts_with(ROW))
+            .map(|line| serde_json::from_str::<(String, String)>(&line[1..]).unwrap())
+            .find(|(path, _)| path == relocated)
+            .expect("relocated resource in script");
+        let crate::Descriptor::Search { index, .. } = serde_json::from_slice(&descriptor).unwrap()
+        else {
+            panic!("expected search descriptor");
+        };
+        let row = index
+            .iter()
+            .find(|row| row.path == relocated)
+            .expect("relocated resource in descriptor");
+        for searchable in [&script_searchable, &row.searchable] {
+            assert!(searchable.split('\0').any(|term| term == "meeting agenda"));
+            assert!(searchable.split('\0').any(|term| term == uri));
+        }
+
+        let size = script.len() + descriptor.len();
+        let exact = CatalogBudget::with_limit(size);
+        assert_eq!(build_indexes(&exact).unwrap(), (script, descriptor));
+        assert_eq!(exact.remaining(), 0);
+        assert!(build_indexes(&CatalogBudget::with_limit(size - 1)).is_err());
     }
 }
