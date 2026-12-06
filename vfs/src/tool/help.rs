@@ -51,7 +51,7 @@ fn infer(schema: &Value, root: &Value, budget: &mut usize, work: &mut Work) -> O
     let direct = infer_direct(schema, root, budget, work);
     let conjuncts = schema["allOf"].as_array().map_or(&[][..], Vec::as_slice);
     work.charge(conjuncts.len())?;
-    agreed_type(
+    intersect_types(
         direct.into_iter().chain(
             conjuncts
                 .iter()
@@ -108,9 +108,19 @@ fn infer_direct(
     (!types.is_empty()).then(|| types.into_iter().collect::<Vec<_>>().join("|"))
 }
 
-fn agreed_type(mut hints: impl Iterator<Item = String>) -> Option<String> {
+fn intersect_types(mut hints: impl Iterator<Item = String>) -> Option<String> {
     let first = hints.next()?;
-    hints.all(|hint| hint == first).then_some(first)
+    let mut compatible = first.split('|').map(str::to_owned).collect::<BTreeSet<_>>();
+    for hint in hints {
+        let next = hint.split('|').collect::<BTreeSet<_>>();
+        let integers_overlap = (compatible.contains("integer") && next.contains("number"))
+            || (compatible.contains("number") && next.contains("integer"));
+        compatible.retain(|kind| next.contains(kind.as_str()));
+        if integers_overlap {
+            compatible.insert("integer".into());
+        }
+    }
+    (!compatible.is_empty()).then(|| compatible.into_iter().collect::<Vec<_>>().join("|"))
 }
 
 // Root references and allOf apply unconditionally. Leave alternatives, references
@@ -183,13 +193,15 @@ fn is_composed(schema: &Value) -> bool {
 }
 
 fn option_type(specs: &[&Value], root: &Value, composed: bool, work: &mut Work) -> String {
-    agreed_type(specs.iter().filter_map(|spec| type_hint(spec, root, work))).unwrap_or_else(|| {
-        if composed || specs.iter().any(|spec| is_composed(spec)) {
-            "json-only".into()
-        } else {
-            "auto".into()
-        }
-    })
+    intersect_types(specs.iter().filter_map(|spec| type_hint(spec, root, work))).unwrap_or_else(
+        || {
+            if composed || specs.iter().any(|spec| is_composed(spec)) {
+                "json-only".into()
+            } else {
+                "auto".into()
+            }
+        },
+    )
 }
 
 pub(super) struct Options<'a> {
@@ -350,7 +362,7 @@ fn detail(out: &mut HelpPage, indent: usize, key: &str, v: &Value) -> fmt::Resul
 fn schema(
     out: &mut HelpPage,
     indent: usize,
-    label: &str,
+    (label, hint): (&str, Option<&str>),
     value: &Value,
     root: &Value,
     flags: bool,
@@ -362,10 +374,11 @@ fn schema(
     let indent = if flags && value["type"] == "object" {
         indent
     } else {
-        let kind = match value.as_bool() {
-            Some(false) => "no values".into(),
-            Some(true) => "any type".into(),
-            None => type_hint(value, root, work)
+        let kind = match (hint, value.as_bool()) {
+            (Some(hint), _) => hint.replace('|', " or "),
+            (_, Some(false)) => "no values".into(),
+            (_, Some(true)) => "any type".into(),
+            _ => type_hint(value, root, work)
                 .unwrap_or_else(|| "type unspecified".into())
                 .replace('|', " or "),
         };
@@ -405,7 +418,9 @@ fn schema(
             .find(|spec| type_hint(spec, root, work).as_deref() == Some(&option_type))
             .unwrap_or(&specs[0]);
         let label = format!("{prefix}{}{status}  ", visible(name));
-        schema(out, indent, &label, field, root, false, work)?;
+        let hint =
+            (!matches!(option_type.as_str(), "auto" | "json-only")).then_some(option_type.as_str());
+        schema(out, indent, (&label, hint), field, root, false, work)?;
     }
     for (key, v) in sorted_fields(value) {
         match key.as_str() {
@@ -423,7 +438,7 @@ fn schema(
                 )?;
             }
             "items" if v.is_object() || v.is_boolean() => {
-                schema(out, indent, "items  ", v, root, false, work)?
+                schema(out, indent, ("items  ", None), v, root, false, work)?
             }
             _ => detail(out, indent, &visible(key), v)?,
         }
@@ -522,10 +537,12 @@ fn render(
             line(out, 2, "The schema allows additional properties.")?;
         }
     }
-    schema(out, 2, "", input, input, true, &mut work)?;
+    schema(out, 2, ("", None), input, input, true, &mut work)?;
     out.write_str("\nOUTPUT SCHEMA\n")?;
     match desc.get("outputSchema") {
-        Some(output) if !output.is_null() => schema(out, 2, "", output, output, false, &mut work)?,
+        Some(output) if !output.is_null() => {
+            schema(out, 2, ("", None), output, output, false, &mut work)?
+        }
         _ => line(out, 2, "No output schema supplied.")?,
     }
     Ok(())
