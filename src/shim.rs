@@ -156,7 +156,13 @@ pub(super) fn run(args: &[OsString]) -> anyhow::Result<std::process::ExitCode> {
     let success = match descriptor {
         Descriptor::Search {
             version: 1, index, ..
-        } => search_index(&index, args, &mut out)?,
+        } => {
+            return Ok(if search_index(&index, args, out)? {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            });
+        }
         Descriptor::Tool {
             version: 1,
             help,

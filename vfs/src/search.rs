@@ -165,10 +165,22 @@ pub(crate) fn script(executable: &Path, tree: &Tree, budget: &CatalogBudget) -> 
     })
 }
 
+// A consumer such as head may stop reading before every match is written.
+fn stdout_open(result: io::Result<()>) -> io::Result<bool> {
+    match result {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(false),
+        // ERROR_PIPE_NOT_CONNECTED: the reader disconnected its end of a named pipe.
+        #[cfg(windows)]
+        Err(error) if error.raw_os_error() == Some(233) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 fn run_with(
     args: &[OsString],
     mut out: impl Write,
-    search: impl FnOnce(&[bool; NAMESPACES.len()], &str, &mut dyn Write) -> Result<()>,
+    search: impl FnOnce(&[bool; NAMESPACES.len()], &str, &mut dyn Write) -> Result<bool>,
 ) -> Result<bool> {
     let mut scopes = [false; NAMESPACES.len()];
     let mut query = None;
@@ -207,8 +219,9 @@ fn run_with(
     if !scopes.contains(&true) {
         scopes.fill(true);
     }
-    search(&scopes, &query, &mut out)?;
-    out.flush()?;
+    if search(&scopes, &query, &mut out)? {
+        stdout_open(out.flush())?;
+    }
     Ok(true)
 }
 
@@ -238,13 +251,15 @@ pub fn run(script: &Path, args: &[OsString]) -> Result<bool> {
                     let (path, searchable): (String, String) = serde_json::from_str(&line[1..])
                         .context("invalid mounted search catalog")?;
                     let namespace = path.split('/').next().unwrap_or_default();
-                    if matches(namespace, &searchable, scopes, query) {
-                        writeln!(out, "{path}")?;
+                    if matches(namespace, &searchable, scopes, query)
+                        && !stdout_open(writeln!(out, "{path}"))?
+                    {
+                        return Ok(false);
                     }
                 }
                 line.clear();
             }
-            Ok(())
+            Ok(true)
         },
     )
 }
@@ -253,10 +268,53 @@ pub fn run(script: &Path, args: &[OsString]) -> Result<bool> {
 pub fn run_index(index: &[crate::SearchRow], args: &[OsString], out: impl Write) -> Result<bool> {
     run_with(args, out, |scopes, query, out| {
         for row in index {
-            if matches(&row.namespace, &row.searchable, scopes, query) {
-                writeln!(out, "{}", row.path)?;
+            if matches(&row.namespace, &row.searchable, scopes, query)
+                && !stdout_open(writeln!(out, "{}", row.path))?
+            {
+                return Ok(false);
             }
         }
-        Ok(())
+        Ok(true)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct FailingOutput {
+        on_write: bool,
+        kind: io::ErrorKind,
+    }
+
+    impl Write for FailingOutput {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            if self.on_write {
+                return Err(self.kind.into());
+            }
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            assert!(!self.on_write, "search flushed after a failed write");
+            Err(self.kind.into())
+        }
+    }
+
+    #[test]
+    fn search_accepts_broken_pipe_only_when_printing_results() {
+        let index = [crate::SearchRow {
+            namespace: "tools".into(),
+            path: "tools/example".into(),
+            searchable: "example".into(),
+        }];
+        for on_write in [true, false] {
+            let broken_pipe = io::ErrorKind::BrokenPipe;
+            let output = |kind| FailingOutput { on_write, kind };
+            let query = ["example".into()];
+            assert!(run_index(&index, &query, output(broken_pipe)).unwrap());
+            assert!(run_index(&index, &query, output(io::ErrorKind::PermissionDenied)).is_err());
+            assert!(run_index(&index, &["--help".into()], output(broken_pipe)).is_err());
+        }
+    }
 }
