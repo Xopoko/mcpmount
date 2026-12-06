@@ -27,12 +27,13 @@ use {
 
 #[cfg(target_os = "linux")]
 const USAGE: &str = "Usage:
-  mcpfs-virtiofs --guest-helper PATH [--uid UID] [--gid GID] [--request-timeout SECONDS] URL SOCKET [options]
-  mcpfs-virtiofs --guest-helper PATH [--uid UID] [--gid GID] [--request-timeout SECONDS] SOCKET --server NAME URL [--request-timeout SECONDS] [options] ...
+  mcpfs-virtiofs --guest-helper PATH [--uid UID] [--gid GID] [--policy-command PROGRAM] [--request-timeout SECONDS] URL SOCKET [options]
+  mcpfs-virtiofs --guest-helper PATH [--uid UID] [--gid GID] [--policy-command PROGRAM] [--request-timeout SECONDS] SOCKET --server NAME URL [--request-timeout SECONDS] [options] ...
 
 Use the existing mcpfs mount options with a Unix socket path in place of the
 mountpoint. PATH is the absolute path to the mcpfs helper inside the guest.
 For each HTTP server, --bearer-token-command PROGRAM supplies a refreshable bearer token.
+--policy-command reads each tool call as JSON on stdin. Exit status 0 allows it.
 UID and GID default to the daemon's effective user and group IDs.";
 
 #[cfg(target_os = "linux")]

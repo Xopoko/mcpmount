@@ -1784,6 +1784,128 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn policy_checks_the_supplied_call_and_kills_abandoned_processes() {
+        let dir = tempfile::tempdir().unwrap();
+        let call_log = dir.path().join("calls");
+        let policy = crate::helper_process::python_helper(
+            dir.path(),
+            r#"
+import json, os, subprocess, sys
+from pathlib import Path
+
+root = Path(__file__).parent
+call = json.load(sys.stdin)
+(root / 'input').write_text(json.dumps(call))
+if 'MCPFS_BEARER_TOKEN' in os.environ:
+    sys.exit(7)
+mode = call['arguments']['foo']
+if mode == 2:
+    print('no\x07 consent\nsecond line')
+    sys.exit(3)
+if mode >= 3:
+    child = r'''
+import sys, time
+from pathlib import Path
+stem = Path(sys.argv[1]) / sys.argv[2]
+stem.with_suffix('.started').touch()
+end = time.monotonic() + 5
+while time.monotonic() < end:
+    if stem.with_suffix('.release').exists():
+        stem.with_suffix('.survived').touch()
+        break
+    time.sleep(.02)
+'''
+    subprocess.run([sys.executable, '-c', child, str(root), str(mode)], check=True)
+"#,
+        );
+        let mut args = vec![
+            "--policy-command".into(),
+            policy.into(),
+            "unused-mount".into(),
+            "--server".into(),
+            "fixture".into(),
+            "stdio://".into(),
+            "--command".into(),
+        ];
+        args.extend(server_command("--call-log"));
+        args.push(call_log.clone().into());
+        let (_, servers, _) = crate::parse_mount(&args).unwrap();
+        let (vfs, sessions) =
+            crate::Vfs::connect(servers, crate::MountOptions::posix("mcpfs"), None)
+                .await
+                .unwrap();
+        let server = vfs.lookup(ROOT, "fixture".as_ref()).unwrap().ino;
+        let tools = vfs.lookup(server, "tools".as_ref()).unwrap().ino;
+        let ino = vfs.lookup(tools, "do_stuff".as_ref()).unwrap().ino;
+        let fh = vfs.open(ino).await.unwrap().fh;
+        let arguments = |mode: i32| Map::from_iter([("foo".into(), mode.into())]);
+        let allowed = vfs.invoke(ino, fh, arguments(1)).await.unwrap();
+        assert_eq!(allowed.status, ToolStatus::Json);
+        let input: Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join("input")).unwrap()).unwrap();
+        assert_eq!(
+            input,
+            json!({
+                "version": 1, "event": "tools/call", "server": "fixture",
+                "tool": "do_stuff", "arguments": {"foo": 1}
+            })
+        );
+        let denied = vfs.invoke(ino, fh, arguments(2)).await.unwrap();
+        assert_eq!(denied.status, ToolStatus::Error);
+        assert_eq!(
+            denied.bytes,
+            br#"{"error":{"message":"denied by policy: no consent"}}"#
+        );
+
+        for mode in [3, 4] {
+            let (cancel, cancelled) = oneshot::channel();
+            let call = {
+                let vfs = vfs.clone();
+                tokio::spawn(async move {
+                    if mode == 3 {
+                        vfs.invoke_cancellable(ino, fh, arguments(mode), cancelled)
+                            .await
+                    } else {
+                        vfs.invoke(ino, fh, arguments(mode)).await
+                    }
+                })
+            };
+            timeout(Duration::from_secs(3), async {
+                while !dir.path().join(format!("{mode}.started")).exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            if mode == 3 {
+                cancel.send(()).unwrap();
+                let output = call.await.unwrap().unwrap();
+                assert_eq!(output.status, ToolStatus::Error);
+                assert_eq!(
+                    output.bytes,
+                    br#"{"error":{"message":"tool handle closed"}}"#
+                );
+            } else {
+                call.abort();
+                assert!(matches!(call.await, Err(error) if error.is_cancelled()));
+            }
+            std::fs::write(dir.path().join(format!("{mode}.release")), []).unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!dir.path().join("3.survived").exists());
+        assert!(!dir.path().join("4.survived").exists());
+        assert_eq!(
+            std::fs::read_to_string(call_log)
+                .unwrap()
+                .lines()
+                .collect::<Vec<_>>(),
+            ["do_stuff"]
+        );
+        vfs.release(ino, fh);
+        sessions.shutdown().await.unwrap();
+    }
+
     #[test]
     fn streamable_http_session() {
         let rt = tokio::runtime::Runtime::new().unwrap();

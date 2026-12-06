@@ -9,7 +9,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
-use crate::{DEFAULT_REQUEST_TIMEOUT, NamingPolicy, ToolForm, credential, mcp, tree};
+use crate::{DEFAULT_REQUEST_TIMEOUT, NamingPolicy, ToolForm, credential, mcp, policy, tree};
 
 pub(crate) const LEGACY_TOKEN_ENV: &str = "MCPFS_BEARER_TOKEN";
 
@@ -21,6 +21,7 @@ pub struct Server {
     request_timeout: Option<Duration>,
     token_command: Option<PathBuf>,
     command: Vec<OsString>,
+    policy_command: Option<PathBuf>,
 }
 
 impl Server {
@@ -40,6 +41,7 @@ impl Server {
             request_timeout: None,
             token_command: None,
             command: Vec::new(),
+            policy_command: None,
         };
         while !options.is_empty() {
             match options {
@@ -145,6 +147,23 @@ impl Server {
     }
 }
 
+pub(crate) fn command_policy(servers: &[Server]) -> Option<policy::CommandPolicy> {
+    // The program applies to the whole mount. The parser stores it once to
+    // preserve parse_mount's existing return type and adapter call sites.
+    let program = servers
+        .iter()
+        .find_map(|server| server.policy_command.clone())?;
+    let hidden_env = std::iter::once(LEGACY_TOKEN_ENV.to_owned())
+        .chain(servers.iter().filter_map(|server| server.token_env.clone()))
+        .collect();
+    let server_names = servers.iter().map(|server| server.name.clone()).collect();
+    Some(policy::CommandPolicy::new(
+        program,
+        hidden_env,
+        server_names,
+    ))
+}
+
 fn take_request_timeout<'a>(
     args: &'a [OsString],
     timeout: &mut Option<Duration>,
@@ -167,17 +186,40 @@ fn take_request_timeout<'a>(
     Ok(rest)
 }
 
-/// Parse shared mount arguments and return the default deadline for resource and tool requests.
-/// A named server can override the default in its options before `--command`.
-pub fn parse_mount(args: &[OsString]) -> Result<(&Path, Vec<Server>, Duration)> {
-    let mut timeout = None;
+fn leading_options<'a>(
+    mut args: &'a [OsString],
+    timeout: &mut Option<Duration>,
+    policy: &mut Option<PathBuf>,
+) -> Result<&'a [OsString]> {
     // In the legacy named form the first token is a mountpoint, even if it
     // spells an option. In the single-server form the second token is positional.
-    let args = if args.get(1).is_some_and(|arg| arg == "--server") {
-        args
-    } else {
-        take_request_timeout(args, &mut timeout)?
-    };
+    while args.get(1).is_none_or(|arg| arg != "--server") {
+        match args {
+            [flag, ..] if flag == "--request-timeout" => {
+                args = take_request_timeout(args, timeout)?;
+            }
+            [flag, ..] if flag == "--policy-command" => {
+                ensure!(policy.is_none(), "duplicate --policy-command");
+                let [_, program, tail @ ..] = args else {
+                    bail!("--policy-command requires a program");
+                };
+                ensure!(!program.is_empty(), "--policy-command requires a program");
+                *policy = Some(program.into());
+                args = tail;
+            }
+            _ => break,
+        }
+    }
+    Ok(args)
+}
+
+/// Parse shared mount arguments, including the mount-wide policy, and return the default
+/// deadline for resource and tool requests. A named server can override the deadline in its
+/// options before `--command`.
+pub fn parse_mount(args: &[OsString]) -> Result<(&Path, Vec<Server>, Duration)> {
+    let mut timeout = None;
+    let mut policy = None;
+    let args = leading_options(args, &mut timeout, &mut policy)?;
     let [first, options @ ..] = args else {
         bail!("expected MCP server options");
     };
@@ -211,6 +253,7 @@ pub fn parse_mount(args: &[OsString]) -> Result<(&Path, Vec<Server>, Duration)> 
                 &mut timeout,
             )?);
         }
+        servers[0].policy_command = policy;
         return Ok((
             Path::new(first),
             servers,
@@ -220,7 +263,8 @@ pub fn parse_mount(args: &[OsString]) -> Result<(&Path, Vec<Server>, Duration)> 
     let [mount, options @ ..] = options else {
         bail!("expected MCP server options");
     };
-    let server = Server::parse(None, first, options, &mut timeout)?;
+    let mut server = Server::parse(None, first, options, &mut timeout)?;
+    server.policy_command = policy;
     Ok((
         Path::new(mount),
         vec![server],
@@ -568,6 +612,46 @@ mod tests {
         let args = ["https://example.com/mcp", "/mount", "--", "fixture"].map(OsString::from);
         let error = parse_mount(&args).err().unwrap();
         assert_eq!(error.to_string(), "-- is only valid for stdio://");
+    }
+
+    #[test]
+    fn leading_policy_can_be_combined_with_timeout_in_either_order() {
+        let timeout = ["--request-timeout", "0.5"];
+        let policy = ["--policy-command", "/path with spaces/check"];
+        for leading in [[policy, timeout], [timeout, policy]] {
+            let args: Vec<_> = leading
+                .into_iter()
+                .flatten()
+                .chain(["/mnt", "--server", "a", "https://example.test"])
+                .map(OsString::from)
+                .collect();
+            let (mount, servers, timeout) = parse_mount(&args).unwrap();
+            assert_eq!(mount, Path::new("/mnt"));
+            assert_eq!(timeout, Duration::from_millis(500));
+            assert_eq!(
+                servers[0].policy_command.as_deref(),
+                Some(Path::new(policy[1]))
+            );
+        }
+        for invalid in [
+            &["--policy-command"][..],
+            &[
+                "--policy-command",
+                "a",
+                "--policy-command",
+                "b",
+                "https://example.test",
+                "/mnt",
+            ],
+        ] {
+            let args: Vec<_> = invalid.iter().map(OsString::from).collect();
+            assert!(parse_mount(&args).is_err());
+        }
+        let legacy =
+            ["--policy-command", "--server", "a", "https://example.test"].map(OsString::from);
+        let (mount, servers, _) = parse_mount(&legacy).unwrap();
+        assert_eq!(mount, Path::new("--policy-command"));
+        assert!(command_policy(&servers).is_none());
     }
 
     #[test]

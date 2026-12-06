@@ -4,10 +4,10 @@ set -euo pipefail
 # Print the mountpoint the way parse_mount in vfs/src/session.rs reads the arguments,
 # followed by x so that command substitution keeps trailing newlines in the path.
 mountpoint() {
-  if [[ ${2-} != --server && ${1-} == --request-timeout ]]; then
+  while [[ ${2-} != --server && ( ${1-} == --request-timeout || ${1-} == --policy-command ) ]]; do
     (( $# >= 2 )) || return 1
     shift 2
-  fi
+  done
   (( $# >= 2 )) || return 1
   local first=$1
   shift
@@ -21,8 +21,8 @@ mountpoint() {
   fi
 }
 if ! dir=$(mountpoint "$@"); then
-  echo 'usage: mount [--request-timeout SECONDS] SERVER_URI MOUNTPOINT [--resource URI]... [--bearer-token-command PROGRAM] [-- PROGRAM ARG...]' >&2
-  echo '       mount [--request-timeout SECONDS] MOUNTPOINT --server NAME URI [--request-timeout SECONDS] [OPTIONS...] [--server NAME URI ...]' >&2
+  echo 'usage: mount [--policy-command PROGRAM] [--request-timeout SECONDS] SERVER_URI MOUNTPOINT [--resource URI]... [--bearer-token-command PROGRAM] [-- PROGRAM ARG...]' >&2
+  echo '       mount [--policy-command PROGRAM] [--request-timeout SECONDS] MOUNTPOINT --server NAME URI [--request-timeout SECONDS] [OPTIONS...] [--server NAME URI ...]' >&2
   exit 2
 fi
 dir=${dir%x}

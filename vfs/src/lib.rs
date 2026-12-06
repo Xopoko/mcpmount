@@ -6,6 +6,7 @@ mod credential;
 mod helper_process;
 mod http;
 mod mcp;
+mod policy;
 mod search;
 mod session;
 mod stdio;
@@ -286,6 +287,7 @@ pub struct Vfs {
     backends: Vec<Backend>,
     handles: Mutex<Handles>,
     open_budget: Option<OpenBudget>,
+    policy: Option<policy::CommandPolicy>,
     next: AtomicU64,
     mounted: SystemTime,
 }
@@ -341,6 +343,7 @@ impl Vfs {
             .iter()
             .map(|server| server.request_timeout(options.request_timeout))
             .collect();
+        let policy = session::command_policy(&servers);
         let Some((tree, sessions)) =
             session::start_servers(servers, options.naming, options.tools, stop).await?
         else {
@@ -361,6 +364,7 @@ impl Vfs {
             backends,
             handles: Mutex::default(),
             open_budget,
+            policy,
             next: AtomicU64::new(1),
             mounted: SystemTime::now(),
         };
@@ -726,9 +730,9 @@ impl Vfs {
         ino: u64,
         fh: u64,
         arguments: Map<String, Value>,
-        cancelled: Option<tokio::sync::oneshot::Receiver<()>>,
+        mut cancelled: Option<tokio::sync::oneshot::Receiver<()>>,
         reservation: Option<OwnedSemaphorePermit>,
-        writer: W,
+        mut writer: W,
     ) -> Result<Result<mcp::WrittenToolOutput<W>, tokio::task::JoinError>, FsError> {
         self.validate_tool(ino, fh)?;
         let node = self.node(ino)?;
@@ -736,6 +740,26 @@ impl Vfs {
             return Err(FsError::NotTool);
         };
         let backend = &self.backends[node.server];
+        if let Some(policy) = &self.policy {
+            let closed = async {
+                if let Some(cancelled) = &mut cancelled {
+                    let _ = cancelled.await;
+                } else {
+                    std::future::pending().await
+                }
+            };
+            let error = tokio::select! {
+                biased;
+                _ = closed => Some("tool handle closed".to_owned()),
+                result = policy.check(node.server, &tool.name, &arguments) => {
+                    result.err().map(|reason| format!("denied by policy: {reason}"))
+                }
+            };
+            if let Some(error) = error {
+                let status = mcp::write_call_error(&mut writer, error).map(|()| ToolStatus::Error);
+                return Ok(Ok((writer, status)));
+            }
+        }
         // A failed or cancelled invocation may still have changed remote state.
         let _invalidate = InvalidateAfterTool(&backend.cache);
         Ok(mcp::call(

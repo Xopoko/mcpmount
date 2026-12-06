@@ -15,9 +15,10 @@ use {
 
 #[cfg(target_os = "linux")]
 const USAGE: &str = "\
-mcpfs-fusefs mount [--request-timeout SECONDS] SERVER_URI MOUNTPOINT [--resource URI]... [--bearer-token-command PROGRAM] [-- PROGRAM ARG...]
-mcpfs-fusefs mount [--request-timeout SECONDS] MOUNTPOINT --server NAME URI [--resource URI]... [--bearer-token-env VAR | --bearer-token-command PROGRAM] [--request-timeout SECONDS] [--command PROGRAM ARG...] [--server NAME URI ...]...
+mcpfs-fusefs mount [--policy-command PROGRAM] [--request-timeout SECONDS] SERVER_URI MOUNTPOINT [--resource URI]... [--bearer-token-command PROGRAM] [-- PROGRAM ARG...]
+mcpfs-fusefs mount [--policy-command PROGRAM] [--request-timeout SECONDS] MOUNTPOINT --server NAME URI [--resource URI]... [--bearer-token-env VAR | --bearer-token-command PROGRAM] [--request-timeout SECONDS] [--command PROGRAM ARG...] [--server NAME URI ...]...
 
+--policy-command reads each tool call as JSON on stdin. Exit status 0 allows it.
 In a named mount, --command consumes arguments up to the next --server.";
 
 #[cfg(target_os = "linux")]

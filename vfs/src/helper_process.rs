@@ -59,8 +59,13 @@ async fn run_inner(
     let write = async move {
         if let Some(input) = input {
             let mut pipe = stdin.expect("piped stdin");
-            pipe.write_all(input).await?;
-            pipe.shutdown().await?;
+            async {
+                pipe.write_all(input).await?;
+                // Tokio's Windows pipe writer can queue the last write.
+                pipe.flush().await
+            }
+            .await
+            .map_err(|error| io::Error::new(error.kind(), format!("writing stdin: {error}")))?;
         }
         Ok(())
     };
