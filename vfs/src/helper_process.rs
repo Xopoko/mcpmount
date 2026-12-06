@@ -1,0 +1,131 @@
+use std::io;
+use std::path::Path;
+use std::process::{ExitStatus, Stdio};
+use std::time::Duration;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+const MAX_STDOUT: u64 = 64 * 1024;
+
+pub(crate) struct Output {
+    pub(crate) status: ExitStatus,
+    pub(crate) stdout: Vec<u8>,
+}
+
+pub(crate) async fn run(
+    program: &Path,
+    input: Option<&[u8]>,
+    removed_envs: &[String],
+    timeout: Duration,
+) -> io::Result<Output> {
+    tokio::time::timeout(timeout, run_inner(program, input, removed_envs))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "timed out"))?
+}
+
+async fn run_inner(
+    program: &Path,
+    input: Option<&[u8]>,
+    removed_envs: &[String],
+) -> io::Result<Output> {
+    #[cfg(windows)]
+    let mut command = crate::stdio::windows::command(program.as_os_str(), &[], removed_envs)
+        .map_err(|error| io::Error::new(error.kind(), "could not resolve program"))?;
+    #[cfg(unix)]
+    let mut command = tokio::process::Command::new(program);
+    command
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        // A helper can write credentials or arbitrary amounts of data to stderr.
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    for name in removed_envs {
+        command.env_remove(name);
+    }
+    #[cfg(unix)]
+    let (mut child, mut group) = {
+        let child = command.process_group(0).spawn()?;
+        let group = crate::stdio::process_group::ProcessGroup::new(child.id().expect("child PID"));
+        (child, group)
+    };
+    #[cfg(windows)]
+    let (mut child, job) = crate::stdio::windows::job::Job::spawn(&mut command)?;
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take().expect("piped stdout");
+    let write = async move {
+        if let Some(input) = input {
+            let mut pipe = stdin.expect("piped stdin");
+            pipe.write_all(input).await?;
+            pipe.shutdown().await?;
+        }
+        Ok(())
+    };
+    let read = async move {
+        let mut output = Vec::new();
+        stdout.take(MAX_STDOUT + 1).read_to_end(&mut output).await?;
+        if output.len() as u64 > MAX_STDOUT {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "stdout exceeds 64 KiB",
+            ));
+        }
+        Ok(output)
+    };
+    let wait = async {
+        #[cfg(unix)]
+        {
+            // Kill descendants before reaping so the group ID cannot be reused.
+            group.wait_for_exit().await?;
+            group.terminate();
+            child.wait().await
+        }
+        #[cfg(windows)]
+        {
+            let status = child.wait().await;
+            drop(job);
+            status
+        }
+    };
+    let (_, stdout, status) = tokio::try_join!(write, read, wait)?;
+    Ok(Output { status, stdout })
+}
+
+#[cfg(test)]
+pub(crate) fn python_helper(dir: &Path, source: &str) -> std::path::PathBuf {
+    let script = dir.join("helper.py");
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        // A separate writer prevents another test's fork from inheriting a
+        // writable descriptor to this executable and causing ETXTBSY.
+        let mut writer = std::process::Command::new("/bin/sh")
+            .args(["-c", "cat > \"$1\" && chmod 700 \"$1\"", "sh"])
+            .arg(&script)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writer
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(format!("#!/usr/bin/env python3\n{source}").as_bytes())
+            .unwrap();
+        assert!(writer.wait().unwrap().success());
+        script
+    }
+    #[cfg(windows)]
+    {
+        std::fs::write(script, source).unwrap();
+        let launcher = dir.join("helper.cmd");
+        std::fs::write(
+            &launcher,
+            "@echo off\r\npy -3.11 \"%~dp0helper.py\"\r\nexit /b %errorlevel%\r\n",
+        )
+        .unwrap();
+        launcher
+    }
+}

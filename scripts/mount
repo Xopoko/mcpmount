@@ -21,7 +21,7 @@ mountpoint() {
   fi
 }
 if ! dir=$(mountpoint "$@"); then
-  echo 'usage: mount [--request-timeout SECONDS] SERVER_URI MOUNTPOINT [--resource URI]... [-- PROGRAM ARG...]' >&2
+  echo 'usage: mount [--request-timeout SECONDS] SERVER_URI MOUNTPOINT [--resource URI]... [--bearer-token-command PROGRAM] [-- PROGRAM ARG...]' >&2
   echo '       mount [--request-timeout SECONDS] MOUNTPOINT --server NAME URI [--request-timeout SECONDS] [OPTIONS...] [--server NAME URI ...]' >&2
   exit 2
 fi

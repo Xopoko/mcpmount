@@ -32,6 +32,7 @@ const USAGE: &str = "Usage:
 
 Use the existing mcpfs mount options with a Unix socket path in place of the
 mountpoint. PATH is the absolute path to the mcpfs helper inside the guest.
+For each HTTP server, --bearer-token-command PROGRAM supplies a refreshable bearer token.
 UID and GID default to the daemon's effective user and group IDs.";
 
 #[cfg(target_os = "linux")]

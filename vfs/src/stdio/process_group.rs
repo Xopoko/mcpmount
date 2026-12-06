@@ -2,14 +2,14 @@ use std::io;
 use std::mem::MaybeUninit;
 use std::time::Duration;
 
-pub(super) struct ProcessGroup(Option<libc::pid_t>);
+pub(crate) struct ProcessGroup(Option<libc::pid_t>);
 
 impl ProcessGroup {
-    pub(super) fn new(pid: u32) -> Self {
+    pub(crate) fn new(pid: u32) -> Self {
         Self(Some(pid as libc::pid_t))
     }
 
-    pub(super) async fn wait_for_exit(&self) -> io::Result<()> {
+    pub(crate) async fn wait_for_exit(&self) -> io::Result<()> {
         let Some(pid) = self.0 else {
             return Ok(());
         };
@@ -23,11 +23,17 @@ impl ProcessGroup {
         }
     }
 
-    pub(super) fn terminate(&mut self) {
+    pub(crate) fn terminate(&mut self) {
         if let Some(pid) = self.0.take() {
             // SAFETY: a negative PID addresses precisely this child's process group.
             unsafe { libc::kill(-pid, libc::SIGKILL) };
         }
+    }
+}
+
+impl Drop for ProcessGroup {
+    fn drop(&mut self) {
+        self.terminate();
     }
 }
 
@@ -46,6 +52,6 @@ fn exited(pid: libc::pid_t) -> io::Result<bool> {
     if result != 0 {
         return Err(io::Error::last_os_error());
     }
-    // Darwin leaves si_pid zero when there is no state change.
+    // The zeroed si_pid stays zero when there is no state change.
     Ok(unsafe { info.assume_init().si_pid() } == pid)
 }

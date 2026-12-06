@@ -283,7 +283,22 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         """Keep expected requests out of the test output."""
 
+    def authorized(self):
+        if "--require-token-file" not in sys.argv:
+            return True
+        token = Path(sys.argv[sys.argv.index("--require-token-file") + 1]).read_text().strip()
+        if self.headers.get("Authorization") == f"Bearer {token}":
+            return True
+        if "--auth-log" in sys.argv:
+            with open(sys.argv[sys.argv.index("--auth-log") + 1], "a") as log:
+                print(self.command, file=log)
+        self.send_response(401)
+        self.end_headers()
+        return False
+
     def do_GET(self):
+        if not self.authorized():
+            return
         if self.path == "/mcp" and self.headers.get("Mcp-Session-Id") == "fixture":
             with self.replay_lock:
                 reply = self.replay.pop(self.headers.get("Last-Event-ID"), None)
@@ -297,11 +312,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_DELETE(self):
         """Close the Streamable HTTP session."""
+        if not self.authorized():
+            return
         self.send_response(200)
         self.end_headers()
 
     def do_POST(self):
         """Require the negotiated session header on requests after initialization."""
+        if not self.authorized():
+            return
         if self.path != "/mcp":
             self.send_error(404)
             return

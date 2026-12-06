@@ -1,6 +1,6 @@
 // Modified in mcpmount, a project based on openai/mcpfs.
-#[cfg(target_os = "macos")]
-mod macos;
+#[cfg(unix)]
+pub(crate) mod process_group;
 #[cfg(any(windows, test))]
 pub(crate) mod windows;
 #[cfg(any(windows, target_os = "macos", test))]
@@ -42,13 +42,13 @@ impl ServiceRole for RawClient {
 }
 
 pub(crate) struct StdioTransport {
+    #[cfg(target_os = "macos")]
+    group: process_group::ProcessGroup,
     child: Child,
     transport: AsyncRwTransport<RawClient, ChildStdout, ChildStdin>,
     catalog: CatalogRequests,
     #[cfg(windows)]
     job: windows::job::Job,
-    #[cfg(target_os = "macos")]
-    group: macos::ProcessGroup,
     #[cfg(any(windows, target_os = "macos"))]
     write_order: write_order::WriteOrder,
 }
@@ -63,7 +63,7 @@ impl StdioTransport {
         #[cfg(not(windows))]
         let mut child = command.spawn()?;
         #[cfg(target_os = "macos")]
-        let group = macos::ProcessGroup::new(child.id().expect("new child has a PID"));
+        let group = process_group::ProcessGroup::new(child.id().expect("new child has a PID"));
         let stdout = child.stdout.take().expect("piped child stdout");
         let stdin = child.stdin.take().expect("piped child stdin");
         Ok(Self {
@@ -167,12 +167,5 @@ impl Transport<RoleClient> for StdioTransport {
             Ok(result) => result.and(kill).and(status),
             Err(_) => kill.and(status),
         }
-    }
-}
-
-#[cfg(target_os = "macos")]
-impl Drop for StdioTransport {
-    fn drop(&mut self) {
-        self.group.terminate();
     }
 }

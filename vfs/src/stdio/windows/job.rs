@@ -16,10 +16,10 @@ use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_SUSPENDED, OpenThread, ResumeThread, THREAD_SUSPEND_RESUME,
 };
 
-pub(in crate::stdio) struct Job(OwnedHandle);
+pub(crate) struct Job(OwnedHandle);
 
 impl Job {
-    pub(in crate::stdio) fn spawn(command: &mut Command) -> io::Result<(Child, Self)> {
+    pub(crate) fn spawn(command: &mut Command) -> io::Result<(Child, Self)> {
         let job = Self::new()?;
         // A launcher can spawn Python immediately. Assign the job before the initial
         // thread runs so every descendant inherits the job.
@@ -62,7 +62,7 @@ impl Job {
         Ok(())
     }
 
-    pub(in crate::stdio) fn terminate(&self) -> io::Result<()> {
+    pub(crate) fn terminate(&self) -> io::Result<()> {
         unsafe { check(TerminateJobObject(self.0.as_raw_handle(), 1)) }
     }
 }

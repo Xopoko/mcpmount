@@ -20,9 +20,9 @@ use self::nfs::{Adapter, NfsAdapter};
 use self::system::{MountSource, Mountpoint, RuntimeDir, Signals};
 
 const USAGE: &str = "\
-mcpmount mount [--request-timeout SECONDS] URI MOUNTPOINT [--resource URI]...
+mcpmount mount [--request-timeout SECONDS] URI MOUNTPOINT [--resource URI]... [--bearer-token-command PROGRAM]
 mcpmount mount stdio:// MOUNTPOINT [OPTIONS] -- PROGRAM [ARGS...]
-mcpmount mount [--request-timeout SECONDS] MOUNTPOINT --server NAME URI [--resource URI]... [--bearer-token-env VAR] [--request-timeout SECONDS] [--server NAME URI ...]...
+mcpmount mount [--request-timeout SECONDS] MOUNTPOINT --server NAME URI [--resource URI]... [--bearer-token-env VAR | --bearer-token-command PROGRAM] [--request-timeout SECONDS] [--server NAME URI ...]...
 mcpmount mount MOUNTPOINT --server NAME stdio:// [OPTIONS] --command PROGRAM [ARGS...]
 mcpmount unmount PID
 

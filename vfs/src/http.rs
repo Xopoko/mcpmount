@@ -6,11 +6,11 @@ use std::sync::Arc;
 
 use futures::StreamExt;
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderName, HeaderValue, WWW_AUTHENTICATE};
-use reqwest::{Response, StatusCode};
+use reqwest::{RequestBuilder, Response, StatusCode};
 use rmcp::model::{ClientJsonRpcMessage, ClientRequest, ErrorData, ServerJsonRpcMessage};
 use rmcp::transport::common::client_side_sse::BoxedSseResponse;
 use rmcp::transport::common::http_header::{
-    EVENT_STREAM_MIME_TYPE, HEADER_SESSION_ID, JSON_MIME_TYPE,
+    EVENT_STREAM_MIME_TYPE, HEADER_LAST_EVENT_ID, HEADER_SESSION_ID, JSON_MIME_TYPE,
 };
 use rmcp::transport::streamable_http_client::{
     AuthRequiredError, InsufficientScopeError, StreamableHttpClient, StreamableHttpError,
@@ -19,6 +19,7 @@ use rmcp::transport::streamable_http_client::{
 use sse_stream::SseStream;
 
 use crate::catalog_result::{CatalogRequests, RawMessage};
+use crate::credential::TokenCommand;
 
 // Match the SDK's stdio frame and SSE event limits.
 const MAX_BODY: usize = 16 * 1024 * 1024;
@@ -27,15 +28,16 @@ type HttpError = StreamableHttpError<reqwest::Error>;
 type PostResponse = StreamableHttpPostResponse;
 
 /// The SDK's reqwest backend buffers entire non-SSE POST responses before decoding.
-/// Keep the SDK transport worker and its GET/DELETE implementations and bound POST reads here.
+/// Keep the SDK transport worker and bound POST reads here.
 #[derive(Clone)]
 pub(crate) struct BoundedHttpClient {
     client: reqwest::Client,
     catalog: Arc<CatalogRequests>,
+    token_command: Option<Arc<TokenCommand>>,
 }
 
 impl BoundedHttpClient {
-    pub(crate) fn new() -> Result<Self, reqwest::Error> {
+    pub(crate) fn new(token_command: Option<TokenCommand>) -> Result<Self, reqwest::Error> {
         Ok(Self {
             client: reqwest::Client::builder()
                 // Match the SDK's defaults. Redirects can disclose caller-supplied headers.
@@ -43,7 +45,31 @@ impl BoundedHttpClient {
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?,
             catalog: Arc::default(),
+            token_command: token_command.map(Arc::new),
         })
+    }
+
+    async fn send(&self, request: RequestBuilder) -> Result<Response, HttpError> {
+        let Some(command) = &self.token_command else {
+            return Ok(request.send().await?);
+        };
+        let retry = request.try_clone().ok_or_else(|| {
+            HttpError::Io(io::Error::other("could not prepare retryable HTTP request"))
+        })?;
+        let credential_error = |error| HttpError::Io(io::Error::other(format!("{error:#}")));
+        let token = command.token().await.map_err(credential_error)?;
+        let response = request.bearer_auth(&*token).send().await?;
+        if response.status() != StatusCode::UNAUTHORIZED {
+            return Ok(response);
+        }
+        drop(response);
+        // A 401 rejects the request before execution. Preserve the request and
+        // session IDs and retry once, including for tools/call.
+        let token = command
+            .after_rejection(&token)
+            .await
+            .map_err(credential_error)?;
+        Ok(retry.bearer_auth(&*token).send().await?)
     }
 
     fn decode(&self, body: &[u8]) -> serde_json::Result<ServerJsonRpcMessage> {
@@ -105,17 +131,46 @@ impl StreamableHttpClient for BoundedHttpClient {
         headers: HashMap<HeaderName, HeaderValue>,
         max_event_size: usize,
     ) -> Result<BoxedSseResponse, HttpError> {
-        let stream = self
+        if self.token_command.is_none() {
+            let stream = self
+                .client
+                .get_stream_with_max_sse_event_size(
+                    uri,
+                    session_id,
+                    last_event_id,
+                    auth_token,
+                    headers,
+                    max_event_size,
+                )
+                .await?;
+            return Ok(self.preserve_catalog(stream));
+        }
+        let mut request = self
             .client
-            .get_stream_with_max_sse_event_size(
-                uri,
-                session_id,
-                last_event_id,
-                auth_token,
-                headers,
-                max_event_size,
-            )
-            .await?;
+            .get(uri.as_ref())
+            .header(ACCEPT, [EVENT_STREAM_MIME_TYPE, JSON_MIME_TYPE].join(", "));
+        if let Some(session_id) = &session_id {
+            request = request.header(HEADER_SESSION_ID, session_id.as_ref());
+        }
+        if let Some(last_event_id) = last_event_id {
+            request = request.header(HEADER_LAST_EVENT_ID, last_event_id);
+        }
+        let response = self.send(custom_headers(request, headers)?).await?;
+        if response.status() == StatusCode::METHOD_NOT_ALLOWED {
+            return Err(HttpError::ServerDoesNotSupportSse);
+        }
+        check_auth_challenge(&response)?;
+        let response = response.error_for_status()?;
+        let content_type = response
+            .headers()
+            .get(CONTENT_TYPE)
+            .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned());
+        if !content_type.as_deref().is_some_and(|ty| {
+            ty.starts_with(EVENT_STREAM_MIME_TYPE) || ty.starts_with(JSON_MIME_TYPE)
+        }) {
+            return Err(HttpError::UnexpectedContentType(content_type));
+        }
+        let stream = bounded_sse(response, max_event_size);
         Ok(self.preserve_catalog(stream))
     }
 
@@ -126,9 +181,21 @@ impl StreamableHttpClient for BoundedHttpClient {
         auth_token: Option<String>,
         headers: HashMap<HeaderName, HeaderValue>,
     ) -> Result<(), HttpError> {
-        self.client
-            .delete_session(uri, session_id, auth_token, headers)
-            .await
+        if self.token_command.is_none() {
+            return self
+                .client
+                .delete_session(uri, session_id, auth_token, headers)
+                .await;
+        }
+        let request = self
+            .client
+            .delete(uri.as_ref())
+            .header(HEADER_SESSION_ID, session_id.as_ref());
+        let response = self.send(custom_headers(request, headers)?).await?;
+        if response.status() != StatusCode::METHOD_NOT_ALLOWED {
+            response.error_for_status()?;
+        }
+        Ok(())
     }
 
     async fn post_message(
@@ -161,33 +228,14 @@ impl StreamableHttpClient for BoundedHttpClient {
         if let Some(token) = auth_token {
             request = request.bearer_auth(token);
         }
-        for (name, value) in headers {
-            if matches!(name.as_str(), "accept" | "mcp-session-id" | "last-event-id") {
-                return Err(HttpError::ReservedHeaderConflict(name.to_string()));
-            }
-            request = request.header(name, value);
-        }
+        request = custom_headers(request, headers)?;
         if let Some(session_id) = &session_id {
             request = request.header(HEADER_SESSION_ID, session_id.as_ref());
         }
         self.catalog.sent(&message);
-        let response = request.json(&message).send().await?;
+        let response = self.send(request.json(&message)).await?;
         let status = response.status();
-        if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
-            && let Some(challenge) = response.headers().get(WWW_AUTHENTICATE)
-        {
-            let challenge = challenge.to_str().map_err(|_| {
-                HttpError::UnexpectedServerResponse("invalid www-authenticate header value".into())
-            })?;
-            return Err(if status == StatusCode::UNAUTHORIZED {
-                HttpError::AuthRequired(AuthRequiredError::new(challenge.to_owned()))
-            } else {
-                HttpError::InsufficientScope(InsufficientScopeError::new(
-                    challenge.to_owned(),
-                    required_scope(challenge),
-                ))
-            });
-        }
+        check_auth_challenge(&response)?;
 
         let expects_reply = matches!(message, ClientJsonRpcMessage::Request(_));
         if matches!(status, StatusCode::ACCEPTED | StatusCode::NO_CONTENT)
@@ -278,6 +326,39 @@ impl StreamableHttpClient for BoundedHttpClient {
         }
         Err(HttpError::UnexpectedContentType(content_type))
     }
+}
+
+fn custom_headers(
+    mut request: RequestBuilder,
+    headers: HashMap<HeaderName, HeaderValue>,
+) -> Result<RequestBuilder, HttpError> {
+    for (name, value) in headers {
+        if matches!(name.as_str(), "accept" | "mcp-session-id" | "last-event-id") {
+            return Err(HttpError::ReservedHeaderConflict(name.to_string()));
+        }
+        request = request.header(name, value);
+    }
+    Ok(request)
+}
+
+fn check_auth_challenge(response: &Response) -> Result<(), HttpError> {
+    let status = response.status();
+    if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+        && let Some(challenge) = response.headers().get(WWW_AUTHENTICATE)
+    {
+        let challenge = challenge.to_str().map_err(|_| {
+            HttpError::UnexpectedServerResponse("invalid www-authenticate header value".into())
+        })?;
+        return Err(if status == StatusCode::UNAUTHORIZED {
+            HttpError::AuthRequired(AuthRequiredError::new(challenge.to_owned()))
+        } else {
+            HttpError::InsufficientScope(InsufficientScopeError::new(
+                challenge.to_owned(),
+                required_scope(challenge),
+            ))
+        });
+    }
+    Ok(())
 }
 
 fn has_media_type(header: &str, expected: &str) -> bool {
@@ -405,7 +486,7 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_advertised_and_streamed_oversize_before_eof() {
-        let client = BoundedHttpClient::new().unwrap();
+        let client = BoundedHttpClient::new(None).unwrap();
         for status in [StatusCode::OK, StatusCode::BAD_REQUEST] {
             for chunked in [false, true] {
                 let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -471,7 +552,7 @@ mod tests {
 
     #[tokio::test]
     async fn post_matches_media_type_essence_case_insensitively() {
-        let client = BoundedHttpClient::new().unwrap();
+        let client = BoundedHttpClient::new(None).unwrap();
         let json = r#"{"jsonrpc":"2.0","id":1,"result":{}}"#;
         let sse = format!("data: {json}\n\n");
         for (content_type, body, expected) in [

@@ -332,7 +332,7 @@ async fn watch_legacy(client: Client, cache: Cache, mut reads: ReadInterests) {
 pub(crate) async fn connect(
     uri: &str,
     command: &[OsString],
-    bearer_token: Option<&str>,
+    auth: Option<crate::credential::Auth<'_>>,
     token_envs: &[String],
 ) -> Result<Session> {
     if uri == "stdio://" {
@@ -364,13 +364,20 @@ pub(crate) async fn connect(
         "expected an http(s) endpoint or stdio://"
     );
     let mut config = StreamableHttpClientTransportConfig::with_uri(uri.to_owned());
-    if let Some(token) = bearer_token {
-        config = config.auth_header(token);
-    }
+    let token_command = match auth {
+        Some(crate::credential::Auth::Static(token)) => {
+            config = config.auth_header(token);
+            None
+        }
+        Some(crate::credential::Auth::Command(command)) => Some(command),
+        None => None,
+    };
     // A lost response must never cause this client to replay a side-effecting tool call.
     config.reinit_on_expired_session = false;
-    let transport =
-        StreamableHttpClientTransport::with_client(crate::http::BoundedHttpClient::new()?, config);
+    let transport = StreamableHttpClientTransport::with_client(
+        crate::http::BoundedHttpClient::new(token_command)?,
+        config,
+    );
     // The HTTP worker switches to legacy stream and session handling even when
     // initialize is rejected. Another discover cannot reset that worker state.
     connect_with_lifecycle(transport, false).await
@@ -1641,6 +1648,142 @@ mod tests {
         (server, lines, format!("http://127.0.0.1:{port}/mcp"))
     }
 
+    #[tokio::test]
+    async fn credential_rotation_retries_tool_post_and_session_delete_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let helper_token = dir.path().join("helper-token");
+        let server_token = dir.path().join("server-token");
+        let auth_log = dir.path().join("auth-log");
+        let call_log = dir.path().join("call-log");
+        let set_tokens = |token| {
+            std::fs::write(&helper_token, token).unwrap();
+            std::fs::write(&server_token, token).unwrap();
+        };
+        let helper = crate::helper_process::python_helper(
+            dir.path(),
+            concat!(
+                "from pathlib import Path\n",
+                "directory = Path(__file__).parent\n",
+                "with (directory / 'helper-log').open('a') as log:\n",
+                "    print('run', file=log)\n",
+                "print((directory / 'helper-token').read_text())\n",
+            ),
+        );
+        set_tokens("initial");
+        let (_server, _lines, endpoint) = http_fixture(&[
+            "--http-json",
+            "--require-token-file",
+            server_token.to_str().unwrap(),
+            "--auth-log",
+            auth_log.to_str().unwrap(),
+            "--call-log",
+            call_log.to_str().unwrap(),
+        ])
+        .await;
+        let args = [
+            endpoint.into(),
+            "unused-mount".into(),
+            "--bearer-token-command".into(),
+            helper.into(),
+        ];
+        let (_, servers, _) = crate::parse_mount(&args).unwrap();
+        let (vfs, sessions) =
+            crate::Vfs::connect(servers, crate::MountOptions::posix("mcpfs"), None)
+                .await
+                .unwrap();
+        let tools = vfs.lookup(ROOT, "tools".as_ref()).unwrap().ino;
+        let tool = vfs.lookup(tools, "do_stuff".as_ref()).unwrap().ino;
+        let fh = vfs.open(tool).await.unwrap().fh;
+        assert_eq!(
+            vfs.invoke(tool, fh, Map::new()).await.unwrap().status,
+            ToolStatus::Json
+        );
+
+        set_tokens("rotated");
+        assert_eq!(
+            vfs.invoke(tool, fh, Map::new()).await.unwrap().status,
+            ToolStatus::Json
+        );
+        std::fs::write(&server_token, "always-rejected").unwrap();
+        assert_eq!(
+            vfs.invoke(tool, fh, Map::new()).await.unwrap().status,
+            ToolStatus::Error
+        );
+        assert_eq!(
+            std::fs::read_to_string(call_log)
+                .unwrap()
+                .lines()
+                .collect::<Vec<_>>(),
+            ["do_stuff", "do_stuff"]
+        );
+        vfs.release(tool, fh);
+
+        set_tokens("closing");
+        sessions.shutdown().await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(auth_log)
+                .unwrap()
+                .lines()
+                .collect::<Vec<_>>(),
+            ["POST", "POST", "POST", "DELETE"]
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("helper-log"))
+                .unwrap()
+                .lines()
+                .count(),
+            4
+        );
+    }
+
+    #[tokio::test]
+    async fn credential_rotation_retries_get_even_without_an_auth_challenge() {
+        use rmcp::transport::streamable_http_client::{StreamableHttpClient, StreamableHttpError};
+
+        let dir = tempfile::tempdir().unwrap();
+        let token = dir.path().join("token");
+        let auth_log = dir.path().join("auth-log");
+        let helper = crate::helper_process::python_helper(
+            dir.path(),
+            "from pathlib import Path\nprint(Path(__file__).with_name('token').read_text())\n",
+        );
+        std::fs::write(&token, "initial").unwrap();
+        let (_server, _lines, endpoint) = http_fixture(&[
+            "--require-token-file",
+            token.to_str().unwrap(),
+            "--auth-log",
+            auth_log.to_str().unwrap(),
+        ])
+        .await;
+        let client =
+            crate::http::BoundedHttpClient::new(Some(crate::credential::TokenCommand::new(helper)))
+                .unwrap();
+        let endpoint: Arc<str> = endpoint.into();
+        for expected in ["initial", "rotated"] {
+            std::fs::write(&token, expected).unwrap();
+            let result = client
+                .get_stream(
+                    endpoint.clone(),
+                    Some("fixture".into()),
+                    None,
+                    None,
+                    Default::default(),
+                )
+                .await;
+            assert!(matches!(
+                result,
+                Err(StreamableHttpError::ServerDoesNotSupportSse)
+            ));
+        }
+        assert_eq!(
+            std::fs::read_to_string(auth_log)
+                .unwrap()
+                .lines()
+                .collect::<Vec<_>>(),
+            ["GET"]
+        );
+    }
+
     #[test]
     fn streamable_http_session() {
         let rt = tokio::runtime::Runtime::new().unwrap();
@@ -1759,7 +1902,7 @@ mod tests {
                 .max_concurrent_requests(1)
                 .reinit_on_expired_session(false);
             let transport = StreamableHttpClientTransport::with_client(
-                crate::http::BoundedHttpClient::new().unwrap(),
+                crate::http::BoundedHttpClient::new(None).unwrap(),
                 config,
             );
             let service = Cache::default()
