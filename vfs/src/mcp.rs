@@ -1792,10 +1792,24 @@ mod tests {
         let policy = crate::helper_process::python_helper(
             dir.path(),
             r#"
-import json, subprocess, sys
+import json, subprocess, sys, time
 from pathlib import Path
 
 root = Path(__file__).parent
+
+def wait_for_release(stem):
+    stem.with_suffix('.started').touch()
+    end = time.monotonic() + 5
+    while time.monotonic() < end:
+        if stem.with_suffix('.release').exists():
+            stem.with_suffix('.survived').touch()
+            return
+        time.sleep(.02)
+
+if len(sys.argv) > 1:
+    wait_for_release(root / sys.argv[1])
+    sys.exit(0)
+
 call = json.load(sys.stdin)
 (root / 'input').write_text(json.dumps(call))
 mode = call['arguments']['foo']
@@ -1803,19 +1817,10 @@ if mode == 2:
     print('no\x07 consent\nsecond line')
     sys.exit(3)
 if mode >= 3:
-    child = r'''
-import sys, time
-from pathlib import Path
-stem = Path(sys.argv[1]) / sys.argv[2]
-stem.with_suffix('.started').touch()
-end = time.monotonic() + 5
-while time.monotonic() < end:
-    if stem.with_suffix('.release').exists():
-        stem.with_suffix('.survived').touch()
-        break
-    time.sleep(.02)
-'''
-    subprocess.run([sys.executable, '-c', child, str(root), str(mode)], check=True)
+    if sys.platform.startswith('linux'):
+        wait_for_release(root / str(mode))
+    else:
+        subprocess.run([sys.executable, __file__, str(mode)], check=True)
 "#,
         );
         let mut args = vec![

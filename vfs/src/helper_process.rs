@@ -46,12 +46,14 @@ async fn run_inner(
     for name in removed_envs {
         command.env_remove(name);
     }
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "linux")))]
     let (mut child, mut group) = {
         let child = command.process_group(0).spawn()?;
         let group = crate::stdio::process_group::ProcessGroup::new(child.id().expect("child PID"));
         (child, group)
     };
+    #[cfg(target_os = "linux")]
+    let mut child = command.spawn()?;
     #[cfg(windows)]
     let (mut child, job) = crate::stdio::windows::job::Job::spawn(&mut command)?;
     let stdin = child.stdin.take();
@@ -81,11 +83,15 @@ async fn run_inner(
         Ok(output)
     };
     let wait = async {
-        #[cfg(unix)]
+        #[cfg(all(unix, not(target_os = "linux")))]
         {
             // Kill descendants before reaping so the group ID cannot be reused.
             group.wait_for_exit().await?;
             group.terminate();
+            child.wait().await
+        }
+        #[cfg(target_os = "linux")]
+        {
             child.wait().await
         }
         #[cfg(windows)]
@@ -157,5 +163,31 @@ mod tests {
         .await
         .unwrap();
         assert!(output.status.success());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn helper_timeout_kills_the_direct_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = python_helper(
+            dir.path(),
+            "import os, time\nfrom pathlib import Path\nPath(__file__).with_name('pid').write_text(str(os.getpid()))\ntime.sleep(30)\n",
+        );
+        let result = run(&program, None, &[], Duration::from_secs(1)).await;
+        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::TimedOut));
+        let pid = std::fs::read_to_string(dir.path().join("pid")).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                if stat
+                    .rsplit_once(") ")
+                    .is_some_and(|(_, fields)| fields.starts_with("Z "))
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("timed-out helper is still running");
     }
 }

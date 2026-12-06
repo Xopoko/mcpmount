@@ -1,5 +1,5 @@
 // Modified in mcpmount, a project based on openai/mcpfs.
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "linux")))]
 pub(crate) mod process_group;
 #[cfg(any(windows, test))]
 pub(crate) mod windows;
