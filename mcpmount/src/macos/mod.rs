@@ -42,6 +42,10 @@ pub fn run() -> Result<()> {
         writeln!(io::stdout().lock(), "{USAGE}")?;
         return Ok(());
     }
+    if matches!(args.as_slice(), [op, flag] if op == "unmount" && help(flag)) {
+        writeln!(io::stdout().lock(), "mcpmount unmount PID")?;
+        return Ok(());
+    }
 
     mcpfs_vfs::set_diagnostic_sink(report);
     let runtime = tokio::runtime::Builder::new_multi_thread()

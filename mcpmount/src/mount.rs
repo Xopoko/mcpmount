@@ -285,6 +285,12 @@ pub fn run() -> Result<()> {
                 mount(rest)
             }
         }
+        [command, flag]
+            if command == "unmount" && matches!(flag.to_str(), Some("--help" | "-h")) =>
+        {
+            writeln!(io::stdout().lock(), "mcpmount unmount PID")?;
+            Ok(())
+        }
         [command, pid] if command == "unmount" => {
             let pid = pid
                 .to_str()
