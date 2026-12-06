@@ -147,16 +147,18 @@ fn run(args: &[OsString]) -> Result<ExitCode> {
     // SAFETY: these getters take no arguments and always succeed.
     let (mut uid, mut gid) = unsafe { (libc::geteuid(), libc::getegid()) };
     let mut mount_args = rest;
-    while let [flag, value, rest @ ..] = mount_args {
+    while let [flag, args @ ..] = mount_args {
         let id = match flag.to_str() {
             Some("--uid") => &mut uid,
             Some("--gid") => &mut gid,
             _ => break,
         };
+        let invalid_id = || format!("{} requires a numeric ID", flag.to_string_lossy());
+        let (value, rest) = args.split_first().with_context(invalid_id)?;
         *id = value
             .to_str()
             .and_then(|value| value.parse().ok())
-            .with_context(|| format!("{} requires a numeric ID", flag.to_string_lossy()))?;
+            .with_context(invalid_id)?;
         mount_args = rest;
     }
     let (socket, servers, request_timeout) = parse_mount(mount_args)?;
@@ -206,6 +208,22 @@ fn run(args: &[OsString]) -> Result<ExitCode> {
         let stopped = sessions.shutdown().await;
         result.and_then(|status| stopped.map(|()| status))
     })
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_guest_id_value_identifies_the_option() {
+        for flag in ["--uid", "--gid"] {
+            let args = ["--guest-helper", "/usr/bin/mcpfs", flag].map(OsString::from);
+            assert_eq!(
+                run(&args).unwrap_err().to_string(),
+                format!("{flag} requires a numeric ID")
+            );
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
