@@ -514,7 +514,8 @@ fn render(
     writeln!(out, "\nSYNOPSIS\n  {command} --help")?;
     if default_empty {
         writeln!(out, "  {command} [--pretty]")?;
-    } else if has_named_options {
+    }
+    if has_named_options {
         writeln!(out, "  {command} [--pretty] TOOL_OPTIONS")?;
     }
     write!(
