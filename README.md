@@ -161,11 +161,11 @@ This example uses the public documentation server. [OpenAI Docs MCP](https://dev
 | Local stdio, including authenticated bridges | `stdio:// /tmp/mcp -- program arg1 arg2` |
 | Concrete resource from a template or an unlisted URI | `https://host.example/mcp /tmp/mcp --resource 'records://team/42'` |
 
-For the single-server syntax above, set `MCPFS_BEARER_TOKEN` in the mounting process's environment for an HTTP bearer token. Have the server's auth client acquire or refresh the token and remount after replacing it. Stdio launches the supplied argv directly.
+For the single-server syntax above, set `MCPFS_BEARER_TOKEN` in the mounting process's environment for an HTTP bearer token. Have the server's auth client acquire or refresh the token and remount after replacing it, or let mcpmount ask a [bearer token command](#bearer-token-command) for a fresh one. Stdio launches the supplied argv directly.
 
 ### Recommendation
 
-Use an `https://` endpoint whenever you supply a bearer token, whether through `MCPFS_BEARER_TOKEN` or a named server's `--bearer-token-env` option. With `http://`, mcpfs sends the token in the clear.
+Use an `https://` endpoint whenever you supply a bearer token, whether through `MCPFS_BEARER_TOKEN`, a named server's `--bearer-token-env` option or `--bearer-token-command`. With `http://`, mcpfs sends the token in the clear.
 
 ### Mount multiple servers
 
@@ -178,11 +178,29 @@ target/release/mcpfs-fusefs mount /tmp/mcp \
 
 The client first sends `server/discover` and falls back to `initialize` after 10 seconds without a reply. If a stdio server then rejects `initialize` with an error for that request, the client waits up to 30 seconds for the outstanding `server/discover` reply. A successful reply establishes the session on the same connection within the 120-second connection deadline.
 
-Put `--request-timeout SECONDS` directly after `mount` in either form, or among the options after the mountpoint, before `--` or `--command` for a stdio server. In the named form it can also go between the mountpoint and the first `--server`. It sets the deadline for each resource read and tool call. The default is 5 seconds and fractional values are accepted. Resource subscriptions keep a fixed 5-second deadline.
+Put `--request-timeout SECONDS` directly after `mount` in either form, after the mountpoint in the single-server form, before `--` for a stdio server, or between the mountpoint and the first `--server` in the named form. It sets the deadline for each resource read and tool call. In the named form, the same option among a server's options, before `--command`, sets the deadline for that server only. The default is 5 seconds and fractional values are accepted. Resource subscriptions keep a fixed 5-second deadline.
 
-Repeat `--server NAME URI` to add a server. Put its `--resource URI` and `--bearer-token-env VAR` options before `--command`. For stdio, `--command` takes the program and its arguments up to the next `--server`. In a named mount, HTTP bearer tokens come from each server's explicit `--bearer-token-env` option.
+Repeat `--server NAME URI` to add a server. Put its `--resource URI`, `--bearer-token-env VAR` or `--bearer-token-command PROGRAM`, and `--request-timeout SECONDS` options before `--command`. For stdio, `--command` takes the program and its arguments up to the next `--server`. In a named mount, HTTP bearer tokens come only from each server's explicit `--bearer-token-env` or `--bearer-token-command` option.
 
 The example exposes `docs/tools/` and the namespaces provided by `local/`. The mount also provides merged `tools/`, `resources/`, and `skills/` directories wherever there are entries. Unique names keep their paths. If two servers both have a tool named `search`, the merged directory exposes `tools/docs:search` and `tools/local:search`. Resources collide at the same relative path. Skill directory collisions receive the prefix on the directory, so each skill keeps its own `SKILL.md` and supporting files. A server named `search`, `tools`, `resources`, or `skills` gets a `~server-` prefix on its top-level directory.
+
+### Bearer token command
+
+`--bearer-token-command PROGRAM` gets the bearer token of an HTTP server from a program. Put it after the mountpoint in the single-server form or among a named server's options. It replaces `--bearer-token-env` and `MCPFS_BEARER_TOKEN` for that server.
+
+The program runs without arguments. Its environment has neither `MCPFS_BEARER_TOKEN` nor the variables named by any `--bearer-token-env` on the mount. It must exit with status 0 within 10 seconds and print either the token or a JSON object such as `{"token":"…","expires_in":3600}` to stdout, at most 64 KiB. Its stderr is discarded. mcpmount keeps a plain token for 5 minutes. A JSON token is renewed 10 seconds before `expires_in` runs out, and is kept for at most 24 hours. Concurrent requests share one run of the program. When the server answers HTTP 401, mcpmount runs the program again and retries the request once with the new token.
+
+### Tool call policy
+
+`--policy-command PROGRAM` asks a program before each tool call. Put it directly after `mount` in either form. For virtio-fs, put it after `--guest-helper`, `--uid` and `--gid`. It applies to every server on the mount.
+
+For each call the program receives one line of JSON on stdin and no arguments:
+
+```json
+{"version":1,"event":"tools/call","server":"docs","tool":"search_openai_docs","arguments":{"query":"streaming"}}
+```
+
+`server` is `null` in the single-server form. Exit status 0 within 5 seconds allows the call. Any other status, a timeout or a failure to start the program blocks it, and the server never receives the request. The tool then fails with `denied by policy:` and the first line of the program's stdout, up to 512 characters. The program does not see `MCPFS_BEARER_TOKEN` or the variables named by `--bearer-token-env`, and its stderr is discarded. Cancelling the tool call stops the program.
 
 ## Serve a virtio-fs share
 
@@ -271,7 +289,7 @@ Both `--name VALUE` and `--name=VALUE` work. String fields preserve their text, 
 
 For fields whose types depend on a schema pattern, reference, or conditional branch, pass a JSON object if help gives no named option.
 
-With no arguments, a tool reads a JSON object from stdin. On a terminal it prompts you to enter JSON and press Ctrl-D. For a plain object schema with no declared parameters, such as `list_api_endpoints`, running the tool on a terminal or with empty stdin sends `{}`. Piped JSON still passes through. An explicit `-` always requires JSON on stdin.
+With no arguments, a tool reads a JSON object from stdin. On a terminal it prompts you to enter JSON and press Ctrl-D. For a plain object schema with no declared parameters, such as `list_api_endpoints`, running the tool on a terminal or with empty stdin sends `{}`. Such a schema may still describe `additionalProperties` or set `maxProperties`, as long as it accepts an empty object. When `additionalProperties` also allows named options, help shows both the bare call and the call with options. Piped JSON still passes through. An explicit `-` always requires JSON on stdin.
 
 A successful call prints `structuredContent` when present, including an explicit `null`. Otherwise it prints the `content` array. When that array contains only one unannotated text block, the script prints the text body verbatim. Tool and RPC errors print their JSON diagnostics.
 
@@ -283,7 +301,7 @@ Use `--` before a tool field named `help` or `pretty`. For example, `--pretty --
 
 Each server keeps up to 256 entries and 16 MiB of resource and skill contents and MIME metadata in memory. Entries live for up to 30 seconds. A resource's shorter `ttlMs` takes precedence, including zero. Discovery builds each distinct skill file once per server. Its paths under `resources/` and `skills/` are hard links to the same inode. Repeated manifest declarations must agree on the file's digest and size. Each open file keeps its own snapshot across expiry and invalidation.
 
-The driver updates a resource's modification time when an open observes different bytes. Reads of identical bytes preserve that timestamp. Attribute lookups use the last observed metadata without fetching the resource.
+The driver updates a resource's modification time when an open observes different bytes. Reads of identical bytes preserve that timestamp, and they keep the last MIME type the server supplied when a later read omits it. Attribute lookups use the last observed metadata without fetching the resource.
 
 Every tool invocation sends a separate MCP request. A tool call clears its server's cached resource and skill contents when it finishes. When a server supports resource subscriptions, the mount watches up to eight recently read, cacheable URIs per server. A resource update evicts that URI, and a resource list change clears the server's cache. The TTL governs freshness when a resource has no active watch. Remount to refresh names and tool schemas.
 
@@ -368,7 +386,7 @@ macOS only:
 
 Shared code, which also changes Linux:
 
-- Every mount command and `scripts/mount` accept `--request-timeout SECONDS`. The default stays 5 seconds. A missing, invalid or repeated value is rejected.
+- Every mount command and `scripts/mount` accept `--request-timeout SECONDS`. The default stays 5 seconds. A missing, invalid or repeated value is rejected. A named server can set its own deadline among its options. In 0.2.0 that position set the deadline for the whole mount. Per-server deadlines are from [openai/mcpfs#31](https://github.com/openai/mcpfs/pull/31), for [openai/mcpfs#29](https://github.com/openai/mcpfs/issues/29).
 - The request deadline also covers sending the request. A tool call, resource read or subscription returns at the deadline even when a stdio server stops reading its input. If the client has already queued a tool call or resource read, a timeout tries to send its cancellation in the background for up to 2 seconds.
 - Startup handles a `server/discover` reply that arrives after the fallback to `initialize`. Only stdio reuses it to finish the handshake, as described in [Mount multiple servers](#mount-multiple-servers). When connection negotiation fails, a late `server/discover` error is added to its diagnostic, and closing the failed connection takes at most 3 seconds.
 - Stopping a stdio server allows 3 seconds in total for closing its transport and for the process to exit, then kills the process. Upstream waits for the transport to close without a time limit.
@@ -381,9 +399,23 @@ Shared code, which also changes Linux:
 - Search matches a resource by its full URI as well as by its name, including after the resource moved to `~value`. From [openai/mcpfs#9](https://github.com/openai/mcpfs/pull/9).
 - The tool helper flushes the result it prints, so a failed write changes its exit status. From [openai/mcpfs#6](https://github.com/openai/mcpfs/pull/6).
 - When a tool's named options are derived from its schema, a local `$ref` is percent-decoded before the JSON Pointer lookup. From [openai/mcpfs#21](https://github.com/openai/mcpfs/pull/21).
-- The HTTP transport matches the JSON and SSE media types of a POST response exactly and case-insensitively, with parameters allowed. The GET event stream keeps the check in rmcp. From [openai/mcpfs#14](https://github.com/openai/mcpfs/pull/14).
+- The HTTP transport matches the JSON and SSE media types of a response exactly and case-insensitively, with parameters allowed. From [openai/mcpfs#14](https://github.com/openai/mcpfs/pull/14).
 - A `nextCursor` that is neither a string nor null fails the listing instead of ending it. From [openai/mcpfs#18](https://github.com/openai/mcpfs/pull/18).
+- `--bearer-token-command PROGRAM` gets an HTTP server's bearer token from a program, keeps it until it expires and renews it after an HTTP 401, as described in [Bearer token command](#bearer-token-command). From [openai/mcpfs#26](https://github.com/openai/mcpfs/pull/26).
+- `--policy-command PROGRAM` lets a program allow or block each tool call, as described in [Tool call policy](#tool-call-policy). From [openai/mcpfs#25](https://github.com/openai/mcpfs/pull/25).
+- The single-server form rejects `stdio://` without `-- PROGRAM` and a `--` after an HTTP URI, as the named form does. From [openai/mcpfs#17](https://github.com/openai/mcpfs/pull/17).
+- A resource read whose bytes are unchanged keeps the MIME type of the previous read when the server omits it. From [openai/mcpfs#16](https://github.com/openai/mcpfs/pull/16).
+- Named options are derived from a tool schema whose root is a local `$ref` and from `allOf` branches with compatible types. From [openai/mcpfs#23](https://github.com/openai/mcpfs/pull/23) and [openai/mcpfs#24](https://github.com/openai/mcpfs/pull/24).
+- A tool whose schema declares no properties but accepts an empty object can be called without input, as described in [Tool arguments](#tool-arguments). Its help shows the bare call next to named options. From [openai/mcpfs#20](https://github.com/openai/mcpfs/pull/20) and [openai/mcpfs#22](https://github.com/openai/mcpfs/pull/22). Unlike [openai/mcpfs#20](https://github.com/openai/mcpfs/pull/20), a schema with declared optional properties still needs explicit input.
+- rmcp is updated from 3.6.0 to 3.12.1, which no longer depends on `chrono`. mcpmount keeps its own HTTP response limits on every path and leaves automatic replacement of expired HTTP sessions off, so a tool call is never sent twice. A tool reply without `content` prints `[]`, as with rmcp's own client. As with 3.6.0, a server's SSE `retry` interval is at least one second, and an SSE reconnect that still gets HTTP 401 after `--bearer-token-command` renewed the token keeps retrying with backoff. From [openai/mcpfs#33](https://github.com/openai/mcpfs/pull/33).
 - The test MCP server has extra modes behind explicit flags.
+
+Linux adapters, scripts and examples:
+
+- `mcpfs-fusefs mount --help`, `scripts/mount --help` and `scripts/unmount --help` print usage without mounting or unmounting. `mcpmount unmount --help` does the same on Windows and macOS. From [openai/mcpfs#5](https://github.com/openai/mcpfs/pull/5) and [openai/mcpfs#12](https://github.com/openai/mcpfs/pull/12).
+- A local FUSE mount writes the Bash it found at mount time into the tool scripts' first line, so tools also work on systems without `/bin/bash`, such as NixOS. It uses `/bin/bash` when that exists and otherwise the first `bash` on `PATH`. If it finds neither, the mount still starts and scripts keep `/bin/bash`. virtio-fs scripts keep `/bin/bash`. From [openai/mcpfs#32](https://github.com/openai/mcpfs/pull/32), for [openai/mcpfs#30](https://github.com/openai/mcpfs/issues/30).
+- `mcpfs-virtiofs` names the option whose value is missing in `--uid` and `--gid` errors, and accepts tool ioctls from 32-bit guests that set the compat flag. From [openai/mcpfs#7](https://github.com/openai/mcpfs/pull/7) and [openai/mcpfs#8](https://github.com/openai/mcpfs/pull/8).
+- The QEMU demos use `-cpu max` and 1 GiB of memory. The FUSE demo checks its prerequisites before building, and the Cargo demo targets fail when their executable is missing or ambiguous. From [openai/mcpfs#28](https://github.com/openai/mcpfs/pull/28), for [openai/mcpfs#27](https://github.com/openai/mcpfs/issues/27), [openai/mcpfs#10](https://github.com/openai/mcpfs/pull/10) and [openai/mcpfs#11](https://github.com/openai/mcpfs/pull/11).
 
 Modified upstream source and manifest files carry a one-line notice. `Cargo.lock` is generated, and this README describes its own changes.
 
