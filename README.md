@@ -348,7 +348,7 @@ cargo test --locked -p mcpmount --test macos_mount -- --ignored
 
 ## Changes from upstream
 
-mcpmount 0.2.0, dated 2026-12-06, changes openai/mcpfs at commit [48b359f](https://github.com/openai/mcpfs/commit/48b359f59fb58b7d679594d42dadaa205fd2e62c) as follows.
+mcpmount changes openai/mcpfs at commit [48b359f](https://github.com/openai/mcpfs/commit/48b359f59fb58b7d679594d42dadaa205fd2e62c) as follows. Fixes taken from open upstream pull requests link to them.
 
 Windows only:
 
@@ -372,10 +372,17 @@ Shared code, which also changes Linux:
 - The request deadline also covers sending the request. A tool call, resource read or subscription returns at the deadline even when a stdio server stops reading its input. If the client has already queued a tool call or resource read, a timeout tries to send its cancellation in the background for up to 2 seconds.
 - Startup handles a `server/discover` reply that arrives after the fallback to `initialize`. Only stdio reuses it to finish the handshake, as described in [Mount multiple servers](#mount-multiple-servers). When connection negotiation fails, a late `server/discover` error is added to its diagnostic, and closing the failed connection takes at most 3 seconds.
 - Stopping a stdio server allows 3 seconds in total for closing its transport and for the process to exit, then kills the process. Upstream waits for the transport to close without a time limit.
-- `search --help` reports a failed write to stdout as an error instead of panicking. Diagnostics from the shared VFS core ignore a closed stderr; the FUSE and virtio-fs adapters print as upstream.
+- `search --help` reports a failed write to stdout as an error instead of panicking. Diagnostics from the shared VFS core ignore a closed stderr. The FUSE and virtio-fs adapters print as upstream, except that `mcpfs-fusefs`, like `mcpfs`, ignores a closed stderr when it prints the error it exits with.
 - A server that declares the skills extension with empty settings mounts with `directoryRead` treated as false. Upstream panics during discovery.
 - `.gitattributes` checks out text files with LF line endings, so the bash scripts also work from a Windows checkout.
 - A resource read or tool call whose caller stops waiting, for example after an interrupted read, is cancelled as after a timeout. No cancellation is sent if the response has already arrived. The resource cache forgets a read that all its callers abandoned.
+- A tool call clears the server's resource cache however it ends, including when its caller stops waiting. From [openai/mcpfs#19](https://github.com/openai/mcpfs/pull/19).
+- `search` exits with status 0 when its reader closes the pipe while it prints matches, for example in `search query | head -1`. From [openai/mcpfs#13](https://github.com/openai/mcpfs/pull/13).
+- Search matches a resource by its full URI as well as by its name, including after the resource moved to `~value`. From [openai/mcpfs#9](https://github.com/openai/mcpfs/pull/9).
+- The tool helper flushes the result it prints, so a failed write changes its exit status. From [openai/mcpfs#6](https://github.com/openai/mcpfs/pull/6).
+- When a tool's named options are derived from its schema, a local `$ref` is percent-decoded before the JSON Pointer lookup. From [openai/mcpfs#21](https://github.com/openai/mcpfs/pull/21).
+- The HTTP transport matches the JSON and SSE media types of a POST response exactly and case-insensitively, with parameters allowed. The GET event stream keeps the check in rmcp. From [openai/mcpfs#14](https://github.com/openai/mcpfs/pull/14).
+- A `nextCursor` that is neither a string nor null fails the listing instead of ending it. From [openai/mcpfs#18](https://github.com/openai/mcpfs/pull/18).
 - The test MCP server has extra modes behind explicit flags.
 
 Modified upstream source and manifest files carry a one-line notice. `Cargo.lock` is generated, and this README describes its own changes.
