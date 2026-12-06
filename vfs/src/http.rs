@@ -163,7 +163,11 @@ impl StreamableHttpClient for BoundedHttpClient {
         if response.status() == StatusCode::NOT_FOUND && session_id.is_some() {
             return Err(HttpError::SessionExpired);
         }
-        check_auth_challenge(&response)?;
+        // The helper already retried after refreshing. Keep a second 401 retryable
+        // so the SSE worker can reconnect with backoff.
+        if response.status() != StatusCode::UNAUTHORIZED {
+            check_auth_challenge(&response)?;
+        }
         let response = response.error_for_status()?;
         let content_type = response
             .headers()
@@ -509,25 +513,118 @@ fn bounded_sse(response: Response, limit: usize) -> BoxedSseResponse {
 mod tests {
     use std::time::Duration;
 
-    use rmcp::model::{CustomRequest, DiscoverRequest, PingRequest, RequestId, ServerResult};
+    use rmcp::model::{
+        CustomRequest, DiscoverRequest, PingRequest, RequestId, ServerNotification, ServerResult,
+    };
+    use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+    use rmcp::transport::{StreamableHttpClientTransport, Transport};
     use serde_json::json;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
 
     use super::*;
 
-    async fn serve_response(listener: TcpListener, response: &str) {
+    async fn serve_response(listener: &TcpListener, response: &str) -> String {
         let (socket, _) = listener.accept().await.unwrap();
         let mut socket = BufReader::new(socket);
-        let mut line = String::new();
+        let mut headers = String::new();
         loop {
-            line.clear();
-            assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
-            if line == "\r\n" {
+            let len = socket.read_line(&mut headers).await.unwrap();
+            assert_ne!(len, 0);
+            if &headers[headers.len() - len..] == "\r\n" {
                 break;
             }
         }
         socket.write_all(response.as_bytes()).await.unwrap();
+        headers
+    }
+
+    fn sse_response(body: &str) -> String {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    #[tokio::test]
+    async fn credential_helper_recovers_sse_after_two_reconnect_rejections() {
+        let dir = tempfile::tempdir().unwrap();
+        let token = dir.path().join("token");
+        std::fs::write(&token, "initial").unwrap();
+        let helper = crate::helper_process::python_helper(
+            dir.path(),
+            "from pathlib import Path\nprint(Path(__file__).with_name('token').read_text())\n",
+        );
+        let client =
+            BoundedHttpClient::new(Some(TokenCommand::new(helper, Arc::default()))).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = StreamableHttpClientTransportConfig::with_uri(format!(
+            "http://{}",
+            listener.local_addr().unwrap()
+        ));
+        let mut transport = StreamableHttpClientTransport::with_client(client, config);
+        let serve = async {
+            let initialize = concat!(
+                r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","capabilities":{},"#,
+                r#""serverInfo":{"name":"fixture","version":"1"}}}"#,
+            );
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: fixture\r\nContent-Length: {}\r\n\r\n{initialize}",
+                initialize.len()
+            );
+            let accepted = "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n";
+            serve_response(&listener, &response).await;
+            serve_response(&listener, accepted).await;
+            serve_response(&listener, &sse_response("id: first\n\n")).await;
+            std::fs::write(&token, "rotated").unwrap();
+
+            let rejected = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer error=\"invalid_token\"\r\nContent-Length: 0\r\n\r\n";
+            let recovered = sse_response(concat!(
+                r#"data: {"jsonrpc":"2.0","method":"notifications/resources/list_changed"}"#,
+                "\n\n",
+            ));
+            for (response, token) in [
+                (rejected, "initial"),
+                (rejected, "rotated"),
+                (&recovered, "rotated"),
+            ] {
+                let headers = serve_response(&listener, response).await;
+                assert!(headers.starts_with("GET "));
+                assert!(headers.contains("last-event-id: first\r\n"));
+                assert!(headers.contains(&format!("authorization: Bearer {token}\r\n")));
+            }
+            serve_response(&listener, accepted).await;
+        };
+        let receive = async {
+            let initialize = json!({
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {"protocolVersion": "2025-11-25", "capabilities": {},
+                           "clientInfo": {"name": "fixture", "version": "1"}},
+            });
+            transport
+                .send(serde_json::from_value(initialize).unwrap())
+                .await
+                .unwrap();
+            assert!(matches!(
+                transport.receive().await,
+                Some(ServerJsonRpcMessage::Response(_))
+            ));
+            let initialized = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+            transport
+                .send(serde_json::from_value(initialized).unwrap())
+                .await
+                .unwrap();
+            assert!(
+                matches!(transport.receive().await, Some(ServerJsonRpcMessage::Notification(message))
+                if matches!(message.notification, ServerNotification::ResourceListChangedNotification(_)))
+            );
+            transport.close().await.unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(15), async {
+            tokio::join!(serve, receive)
+        })
+        .await
+        .expect("the shared SSE stream should deliver a notification after reconnecting");
     }
 
     #[tokio::test]
@@ -627,7 +724,7 @@ mod tests {
             );
             let (_, result) = tokio::time::timeout(Duration::from_secs(5), async {
                 tokio::join!(
-                    serve_response(listener, &reply),
+                    serve_response(&listener, &reply),
                     client.post_message(url, message, None, None, HashMap::new())
                 )
             })
@@ -706,7 +803,7 @@ mod tests {
             };
             tokio::time::timeout(Duration::from_secs(5), async {
                 let (_, response) = tokio::join!(
-                    serve_response(listener, &reply),
+                    serve_response(&listener, &reply),
                     client.post_message_with_response_limits(
                         url,
                         message,
