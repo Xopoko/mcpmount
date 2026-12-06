@@ -57,6 +57,7 @@ impl TokenCommand {
     pub(crate) async fn after_rejection(&self, rejected: &Arc<str>) -> Result<Arc<str>> {
         let mut cached = self.cached.lock().await;
         if let Some(entry) = cached.as_ref()
+            && Instant::now() < entry.until
             && !Arc::ptr_eq(&entry.token, rejected)
         {
             // Another request refreshed this generation, even if the helper
@@ -158,6 +159,24 @@ mod tests {
         let renewed = renewed.unwrap();
         assert!(!Arc::ptr_eq(&first, &renewed));
         assert!(Arc::ptr_eq(&renewed, &other.unwrap()));
+    }
+
+    #[tokio::test]
+    async fn rejection_refreshes_an_expired_newer_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let command = TokenCommand::new(
+            python_helper(dir.path(), "print('same-token')\n"),
+            Arc::default(),
+        );
+        let rejected = command.token().await.unwrap();
+        let newer = command.after_rejection(&rejected).await.unwrap();
+        assert!(!Arc::ptr_eq(&rejected, &newer));
+
+        tokio::time::pause();
+        tokio::time::advance(DEFAULT_LIFETIME).await;
+        tokio::time::resume();
+        let refreshed = command.after_rejection(&rejected).await.unwrap();
+        assert!(!Arc::ptr_eq(&newer, &refreshed));
     }
 
     #[tokio::test]
