@@ -456,11 +456,18 @@ fn root_reference_exposes_its_named_properties() {
         let help = String::from_utf8(shell(&desc, &["--help"]).stdout).unwrap();
         assert!(help.contains("--name (required)  string"), "{help}");
     }
+}
 
+#[test]
+fn root_reference_cycle_preserves_named_properties() {
     let desc = json!({"name": "choose", "inputSchema": {
-        "$ref": "#/$defs/alias", "$defs": {"alias": {"$ref": "#"}}
+        "$ref": "#/$defs/alias",
+        "$defs": {"alias": {"$ref": "#", "properties": {"name": {"type": "string"}}}}
     }});
-    assert!(arguments(&desc, &["--name=001"]).is_err());
+    assert_eq!(
+        arguments(&desc, &["--name=001"]).unwrap(),
+        json!({"name": "001"})
+    );
 }
 
 #[test]
