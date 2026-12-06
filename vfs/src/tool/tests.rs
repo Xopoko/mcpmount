@@ -464,6 +464,30 @@ fn root_reference_exposes_its_named_properties() {
 }
 
 #[test]
+fn root_reference_does_not_infer_fields_from_an_embedded_resource() {
+    let desc = json!({"name": "choose", "inputSchema": {
+        "$ref": "#/$defs/alias",
+        "$defs": {
+            "Args": {"properties": {"label": {"type": "integer"}}},
+            "alias": {
+                "$id": "https://example.test/embedded",
+                "$ref": "#/$defs/Args",
+                "properties": {"aliasFlag": {"type": "boolean"}},
+                "$defs": {"Args": {"properties": {"label": {"type": "string"}}}}
+            }
+        }
+    }});
+    for arg in ["--label=5", "--aliasFlag"] {
+        let error = arguments(&desc, &[arg]).unwrap_err().to_string();
+        assert!(error.contains("Pass a JSON object"), "{error}");
+    }
+    assert_eq!(
+        arguments(&desc, &[r#"{"label":"5"}"#]).unwrap(),
+        json!({"label": "5"})
+    );
+}
+
+#[test]
 fn help_limit_counts_shell_comment_bytes_and_retains_named_options() {
     let mut desc = descriptor();
     desc["description"] = json!("Choose café.\n\nChoose a size.");

@@ -134,7 +134,11 @@ fn clauses<'a>(schema: &'a Value, root: &'a Value, work: &mut Work) -> Option<Ve
             let Some(target) = resolve_local_ref(root, fragment, work) else {
                 break;
             };
-            if std::ptr::eq(target, root) || !visited.insert(std::ptr::from_ref(target)) {
+            // A nested resource can resolve its local references against a different root.
+            if target.get("$id").is_some()
+                || std::ptr::eq(target, root)
+                || !visited.insert(std::ptr::from_ref(target))
+            {
                 break;
             }
             work.charge(1)?;
