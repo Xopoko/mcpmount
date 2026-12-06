@@ -2064,6 +2064,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn named_servers_use_separate_deadlines_for_tools_and_resources() {
+        use crate::{FsError, MountOptions, Vfs, parse_mount};
+        use std::ffi::OsStr;
+
+        let mut args = Vec::new();
+        args.extend(["--request-timeout", "0.125", "unused-mount"].map(OsString::from));
+        for name in ["short", "long"] {
+            args.extend(["--server", name, "stdio://"].map(OsString::from));
+            if name == "long" {
+                args.extend(["--request-timeout", "3"].map(OsString::from));
+            }
+            args.push("--command".into());
+            args.extend(server_command("--slow-requests"));
+        }
+        let (_, servers, default) = parse_mount(&args).unwrap();
+        let mut options = MountOptions::posix("mcpfs");
+        options.request_timeout = default;
+        let (vfs, sessions) = Vfs::connect(servers, options, None).await.unwrap();
+        let lookup = |components: &[&str]| {
+            components.iter().fold(ROOT, |parent, name| {
+                vfs.lookup(parent, OsStr::new(name)).unwrap().ino
+            })
+        };
+        let short_tool = lookup(&["short", "tools", "do_stuff"]);
+        let long_tool = lookup(&["long", "tools", "do_stuff"]);
+        let short_handle = vfs.open(short_tool).await.unwrap().fh;
+        let long_handle = vfs.open(long_tool).await.unwrap().fh;
+        let (short_call, long_call) = tokio::join!(
+            vfs.invoke(short_tool, short_handle, Map::new()),
+            vfs.invoke(long_tool, long_handle, Map::new()),
+        );
+        let short_call = short_call.unwrap();
+        assert_eq!(short_call.status, ToolStatus::Error);
+        let error: Value = serde_json::from_slice(&short_call.bytes).unwrap();
+        assert!(
+            error["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("request timeout")
+        );
+        assert_eq!(long_call.unwrap().status, ToolStatus::Json);
+        assert!(vfs.release(short_tool, short_handle));
+        assert!(vfs.release(long_tool, long_handle));
+
+        let short_resource = lookup(&["short", "resources", "cache", "fixture", "default"]);
+        let long_resource = lookup(&["long", "resources", "cache", "fixture", "default"]);
+        let (short_read, long_read) =
+            tokio::join!(vfs.open(short_resource), vfs.open(long_resource));
+        assert_eq!(short_read.err(), Some(FsError::Io));
+        let long_read = long_read.unwrap();
+        assert_eq!(
+            vfs.read(long_resource, long_read.fh, 0, 1)
+                .unwrap()
+                .as_ref(),
+            b"1"
+        );
+        assert!(vfs.release(long_resource, long_read.fh));
+        sessions.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn cancelled_tool_invocation_invalidates_cached_resource() {
         let (_server, mut lines, endpoint) = http_fixture(&["--stall-post"]).await;
         let args = [OsString::from(endpoint), OsString::from("unused-mount")];

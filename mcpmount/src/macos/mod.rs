@@ -22,13 +22,14 @@ use self::system::{MountSource, Mountpoint, RuntimeDir, Signals};
 const USAGE: &str = "\
 mcpmount mount [--request-timeout SECONDS] URI MOUNTPOINT [--resource URI]...
 mcpmount mount stdio:// MOUNTPOINT [OPTIONS] -- PROGRAM [ARGS...]
-mcpmount mount [--request-timeout SECONDS] MOUNTPOINT --server NAME URI [--resource URI]... [--bearer-token-env VAR] [--server NAME URI ...]...
+mcpmount mount [--request-timeout SECONDS] MOUNTPOINT --server NAME URI [--resource URI]... [--bearer-token-env VAR] [--request-timeout SECONDS] [--server NAME URI ...]...
 mcpmount mount MOUNTPOINT --server NAME stdio:// [OPTIONS] --command PROGRAM [ARGS...]
 mcpmount unmount PID
 
 MOUNTPOINT is an empty directory owned by the current user or a new directory inside an existing directory.
 The mount runs in the foreground. Press Ctrl+C, use unmount PID, or run umount MOUNTPOINT to stop it.
 --request-timeout SECONDS sets the resource and tool request timeout (default 5 seconds).
+Within a named server's options it overrides the mount default for that server.
 In a named mount, --command consumes arguments up to the next --server.";
 
 pub fn run() -> Result<()> {
@@ -114,7 +115,7 @@ async fn mount(args: &[OsString]) -> Result<()> {
         else {
             return Ok(());
         };
-        let result = match Adapter::new(vfs, request_timeout) {
+        let result = match Adapter::new(vfs) {
             Ok(fs) => serve(&point, &source, nfs, Arc::new(fs), &mut stop, &force_stop).await,
             Err(error) => Err(anyhow::anyhow!("building the NFS catalog: {error:?}")),
         };

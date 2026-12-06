@@ -28,7 +28,7 @@ use {
 #[cfg(target_os = "linux")]
 const USAGE: &str = "Usage:
   mcpfs-virtiofs --guest-helper PATH [--uid UID] [--gid GID] [--request-timeout SECONDS] URL SOCKET [options]
-  mcpfs-virtiofs --guest-helper PATH [--uid UID] [--gid GID] [--request-timeout SECONDS] SOCKET --server NAME URL [options] ...
+  mcpfs-virtiofs --guest-helper PATH [--uid UID] [--gid GID] [--request-timeout SECONDS] SOCKET --server NAME URL [--request-timeout SECONDS] [options] ...
 
 Use the existing mcpfs mount options with a Unix socket path in place of the
 mountpoint. PATH is the absolute path to the mcpfs helper inside the guest.

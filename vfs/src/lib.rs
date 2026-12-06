@@ -109,7 +109,7 @@ pub enum ToolForm {
     Executable(Arc<[u8]>),
 }
 
-/// Catalog projection and the deadline for each resource read and tool call.
+/// Catalog projection and the default deadline for resource reads and tool calls.
 pub struct MountOptions {
     pub request_timeout: Duration,
     pub naming: NamingPolicy,
@@ -264,6 +264,7 @@ impl Handles {
 struct Backend {
     client: mcp::Client,
     cache: Cache,
+    request_timeout: Duration,
 }
 
 struct InvalidateAfterTool<'a>(&'a Cache);
@@ -280,7 +281,6 @@ pub struct Vfs {
     backends: Vec<Backend>,
     handles: Mutex<Handles>,
     open_budget: Option<OpenBudget>,
-    request_timeout: Duration,
     next: AtomicU64,
     mounted: SystemTime,
 }
@@ -331,6 +331,11 @@ impl Vfs {
             !options.request_timeout.is_zero(),
             "request timeout must be positive"
         );
+        // Sessions keep the order of the servers they were started from.
+        let timeouts: Vec<_> = servers
+            .iter()
+            .map(|server| server.request_timeout(options.request_timeout))
+            .collect();
         let Some((tree, sessions)) =
             session::start_servers(servers, options.naming, options.tools, stop).await?
         else {
@@ -339,9 +344,11 @@ impl Vfs {
         let backends = sessions
             .0
             .iter()
-            .map(|service| Backend {
+            .zip(timeouts)
+            .map(|(service, request_timeout)| Backend {
                 client: service.peer().clone(),
                 cache: service.service().clone(),
+                request_timeout,
             })
             .collect();
         let vfs = Self {
@@ -349,7 +356,6 @@ impl Vfs {
             backends,
             handles: Mutex::default(),
             open_budget,
-            request_timeout: options.request_timeout,
             next: AtomicU64::new(1),
             mounted: SystemTime::now(),
         };
@@ -358,6 +364,12 @@ impl Vfs {
 
     fn node(&self, ino: u64) -> Result<&Node, FsError> {
         self.tree.node(ino).ok_or(FsError::NotFound)
+    }
+
+    /// Return the effective request timeout for the server that provides this inode.
+    #[cfg(target_os = "macos")]
+    pub fn request_timeout(&self, ino: u64) -> Result<Duration, FsError> {
+        Ok(self.backends[self.node(ino)?.server].request_timeout)
     }
 
     pub fn lookup(&self, parent: u64, name: &OsStr) -> Result<Attr, FsError> {
@@ -468,7 +480,7 @@ impl Vfs {
                 let backend = &self.backends[node.server];
                 let data = backend
                     .cache
-                    .read(&backend.client, resource, self.request_timeout)
+                    .read(&backend.client, resource, backend.request_timeout)
                     .await
                     .map_err(|e| {
                         report(format_args!("resources/read: {e:#}"));
@@ -725,7 +737,7 @@ impl Vfs {
             &backend.client,
             &tool.name,
             arguments,
-            self.request_timeout,
+            backend.request_timeout,
             cancelled,
             reservation,
             writer,

@@ -280,12 +280,10 @@ pub struct Adapter {
     fetches: FetchQueue,
     snapshot_waiters: Semaphore,
     stopping: watch::Sender<bool>,
-    hold: Duration,
-    fetch_window: Duration,
 }
 
 impl Adapter {
-    pub fn new(vfs: Arc<Vfs>, request_timeout: Duration) -> Result<Self, FsError> {
+    pub fn new(vfs: Arc<Vfs>) -> Result<Self, FsError> {
         let ids = Ids::build(|ino| {
             vfs.readdir(ino, 2).map(|entries| {
                 entries.map(|entry| (entry.ino, entry.name.as_bytes().to_vec(), entry.kind))
@@ -304,8 +302,6 @@ impl Adapter {
             fetches: FetchQueue::new(FETCH_SLOTS, FETCH_QUEUE),
             snapshot_waiters: Semaphore::new(SNAPSHOT_WAITERS),
             stopping: watch::channel(false).0,
-            hold: HOLD.min(request_timeout),
-            fetch_window: FETCH_WINDOW.min(request_timeout),
         })
     }
 
@@ -325,7 +321,8 @@ impl Adapter {
     }
 
     async fn snapshot(&self, ino: u64, read: bool) -> Result<SnapshotReply<Snapshot>, nfsstat3> {
-        let hold_until = Instant::now() + self.hold;
+        let request_timeout = self.vfs.request_timeout(ino).map_err(filesystem_error)?;
+        let hold_until = Instant::now() + HOLD.min(request_timeout);
         let mut stop = self.stopping.subscribe();
         if *stop.borrow() {
             return Err(NFS3ERR_IO);
@@ -358,7 +355,7 @@ impl Adapter {
                     return slot.reply(result);
                 }
             } else if existing.is_none() || state.result.is_some() {
-                let deadline = now + self.fetch_window;
+                let deadline = now + FETCH_WINDOW.min(request_timeout);
                 let fetch = if resource {
                     Some(
                         self.fetches

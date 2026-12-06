@@ -18,6 +18,7 @@ pub struct Server {
     uri: String,
     resources: Vec<String>,
     token_env: Option<String>,
+    request_timeout: Option<Duration>,
     command: Vec<OsString>,
 }
 
@@ -26,7 +27,7 @@ impl Server {
         name: Option<String>,
         uri: &OsStr,
         mut options: &[OsString],
-        timeout: &mut Option<Duration>,
+        mount_timeout: &mut Option<Duration>,
     ) -> Result<Self> {
         let uri = uri.to_str().context("server URI must be UTF-8")?.into();
         let command_flag = if name.is_some() { "--command" } else { "--" };
@@ -35,11 +36,17 @@ impl Server {
             uri,
             resources: Vec::new(),
             token_env: None,
+            request_timeout: None,
             command: Vec::new(),
         };
         while !options.is_empty() {
             match options {
                 [flag, ..] if flag == "--request-timeout" => {
+                    let timeout = if server.name.is_some() {
+                        &mut server.request_timeout
+                    } else {
+                        &mut *mount_timeout
+                    };
                     options = take_request_timeout(options, timeout)?;
                 }
                 [flag, value, tail @ ..] if flag == "--resource" => {
@@ -90,6 +97,10 @@ impl Server {
         Ok(server)
     }
 
+    pub(crate) fn request_timeout(&self, default: Duration) -> Duration {
+        self.request_timeout.unwrap_or(default)
+    }
+
     fn bearer_token(&self) -> Result<Option<String>> {
         if let Some(env) = &self.token_env {
             let token =
@@ -129,8 +140,8 @@ fn take_request_timeout<'a>(
     Ok(rest)
 }
 
-/// Parse shared mount arguments, including the resource and tool request timeout.
-/// The timeout can precede positional arguments or appear in the mount options before the stdio command.
+/// Parse shared mount arguments and return the default deadline for resource and tool requests.
+/// A named server can override the default in its options before `--command`.
 pub fn parse_mount(args: &[OsString]) -> Result<(&Path, Vec<Server>, Duration)> {
     let mut timeout = None;
     // In the legacy named form the first token is a mountpoint, even if it
@@ -543,16 +554,77 @@ mod tests {
         assert_eq!(parse_mount(&args).unwrap().2, Duration::from_millis(500));
         let args = ["https://example.com", "/mount"].map(OsString::from);
         assert_eq!(parse_mount(&args).unwrap().2, DEFAULT_REQUEST_TIMEOUT);
-        for invalid in ["0", "-1", "NaN", "inf", "foo"] {
-            let args = [
-                "https://example.com",
-                "/mount",
-                "--request-timeout",
-                invalid,
-            ]
-            .map(OsString::from);
-            assert!(parse_mount(&args).is_err());
+    }
+
+    #[test]
+    fn named_request_timeout_overrides_the_global_default() {
+        let args = [
+            "--request-timeout",
+            "2.5",
+            "/mount",
+            "--server",
+            "local",
+            "stdio://",
+            "--request-timeout",
+            "0.125",
+            "--command",
+            "program",
+            "--request-timeout",
+            "42",
+            "--server",
+            "remote",
+            "https://example.com",
+            "--server",
+            "slow",
+            "https://example.net",
+            "--request-timeout",
+            "30",
+        ]
+        .map(OsString::from);
+        let (_, servers, default) = parse_mount(&args).unwrap();
+        assert_eq!(default, Duration::from_millis(2500));
+        assert_eq!(
+            servers[0].request_timeout(default),
+            Duration::from_millis(125)
+        );
+        assert_eq!(servers[0].command, ["program", "--request-timeout", "42"]);
+        assert_eq!(servers[1].request_timeout(default), default);
+        assert_eq!(servers[2].request_timeout(default), Duration::from_secs(30));
+    }
+
+    #[test]
+    fn request_timeout_rejects_missing_invalid_and_duplicate_values() {
+        let flag = "--request-timeout";
+        for prefix in [
+            &["https://example.com", "/mount"][..],
+            &["/mount", "--server", "local", "https://example.com"],
+        ] {
+            for (options, expected) in [
+                (&[flag][..], "requires positive seconds"),
+                (&[flag, "0"], "requires positive seconds"),
+                (&[flag, "-1"], "requires positive seconds"),
+                (&[flag, "NaN"], "requires positive seconds"),
+                (&[flag, "inf"], "requires positive seconds"),
+                (&[flag, "foo"], "requires positive seconds"),
+                (&[flag, "1", flag, "2"], "duplicate --request-timeout"),
+            ] {
+                let args: Vec<_> = prefix.iter().chain(options).map(OsString::from).collect();
+                let error = parse_mount(&args).err().unwrap();
+                assert!(error.to_string().contains(expected), "{args:?}: {error}");
+            }
         }
+        let args = [
+            flag,
+            "1",
+            "/mount",
+            flag,
+            "2",
+            "--server",
+            "name",
+            "https://example.com",
+        ];
+        let error = parse_mount(&args.map(OsString::from)).err().unwrap();
+        assert_eq!(error.to_string(), "duplicate --request-timeout");
     }
 
     #[test]

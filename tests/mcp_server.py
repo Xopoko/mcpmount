@@ -218,6 +218,8 @@ def dispatch(method, params):
         return result
     if method == "resources/read":
         uri = params["uri"]
+        if "--slow-requests" in sys.argv and uri == "cache://fixture/default":
+            time.sleep(0.6)
         if uri.startswith("cache://"):
             READS[uri] += 1
             count = str(READS[uri])
@@ -258,6 +260,8 @@ def dispatch(method, params):
         if name == "rpc_error":
             raise KeyError("tool rpc error")
         arguments = params["arguments"]
+        if "--slow-requests" in sys.argv and name == "do_stuff":
+            time.sleep(0.6)
         if name == "result_format":
             return {"resultType": "complete", **RESULTS[arguments["value"]]}
         text = f"{FIXTURE_NAME}:{name}" if FIXTURE_NAME else name

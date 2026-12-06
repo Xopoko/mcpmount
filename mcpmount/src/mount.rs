@@ -32,7 +32,7 @@ use crate::stop_pipe;
 
 const USAGE: &str = "\
 mcpmount mount [--request-timeout SECONDS] SERVER_URI MOUNTPOINT [--resource URI]... [-- PROGRAM ARG...]
-mcpmount mount [--request-timeout SECONDS] MOUNTPOINT --server NAME URI [--resource URI]... [--bearer-token-env VAR] [--command PROGRAM ARG...] [--server NAME URI ...]...
+mcpmount mount [--request-timeout SECONDS] MOUNTPOINT --server NAME URI [--resource URI]... [--bearer-token-env VAR] [--request-timeout SECONDS] [--command PROGRAM ARG...] [--server NAME URI ...]...
 mcpmount unmount PID
 
 MOUNTPOINT is a drive letter (M:) or a new directory inside an existing directory.
