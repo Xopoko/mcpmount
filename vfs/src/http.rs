@@ -8,7 +8,7 @@ use futures::StreamExt;
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderName, HeaderValue, WWW_AUTHENTICATE};
 use reqwest::{RequestBuilder, Response, StatusCode};
 use rmcp::model::{ClientJsonRpcMessage, ClientRequest, ErrorData, ServerJsonRpcMessage};
-use rmcp::transport::common::client_side_sse::BoxedSseResponse;
+use rmcp::transport::common::client_side_sse::{BoxedSseResponse, ExponentialBackoff};
 use rmcp::transport::common::http_header::{
     EVENT_STREAM_MIME_TYPE, HEADER_LAST_EVENT_ID, HEADER_SESSION_ID, JSON_MIME_TYPE,
 };
@@ -80,11 +80,14 @@ impl BoundedHttpClient {
         }
     }
 
-    fn preserve_catalog(&self, stream: BoxedSseResponse) -> BoxedSseResponse {
+    fn prepare_sse(&self, stream: BoxedSseResponse) -> BoxedSseResponse {
+        const MIN_RETRY_MS: u64 = ExponentialBackoff::DEFAULT_DURATION.as_millis() as u64;
         let catalog = self.catalog.clone();
         stream
             .map(move |event| {
                 event.map(|mut event| {
+                    // The SDK keeps the last server retry interval across reconnects.
+                    event.retry = event.retry.map(|retry| retry.max(MIN_RETRY_MS));
                     if matches!(event.event.as_deref(), None | Some("") | Some("message"))
                         && catalog.pending()
                         && let Some(data) = &mut event.data
@@ -144,7 +147,7 @@ impl StreamableHttpClient for BoundedHttpClient {
                     max_event_size,
                 )
                 .await?;
-            return Ok(self.preserve_catalog(stream));
+            return Ok(self.prepare_sse(stream));
         }
         let mut request = self
             .client
@@ -179,7 +182,7 @@ impl StreamableHttpClient for BoundedHttpClient {
             return Err(HttpError::UnexpectedContentType(content_type));
         }
         let stream = bounded_sse(response, max_event_size);
-        Ok(self.preserve_catalog(stream))
+        Ok(self.prepare_sse(stream))
     }
 
     async fn delete_session(
@@ -352,7 +355,7 @@ impl StreamableHttpClient for BoundedHttpClient {
             .is_some_and(|ty| has_media_type(ty, EVENT_STREAM_MIME_TYPE))
         {
             return Ok(PostResponse::Sse(
-                self.preserve_catalog(bounded_sse(
+                self.prepare_sse(bounded_sse(
                     response,
                     limits.max_sse_event_size.min(MAX_BODY),
                 )),
@@ -625,6 +628,55 @@ mod tests {
         })
         .await
         .expect("the shared SSE stream should deliver a notification after reconnecting");
+    }
+
+    #[tokio::test]
+    async fn limits_server_retry_on_post_and_both_get_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let helper = crate::helper_process::python_helper(dir.path(), "print('fixture-token')\n");
+        let helper_client =
+            BoundedHttpClient::new(Some(TokenCommand::new(helper, Arc::default()))).unwrap();
+        let static_client = BoundedHttpClient::new(None).unwrap();
+        let response = sse_response("retry: 0\n\nretry: 250\n\nretry: 1250\n\ndata: example\n\n");
+
+        for (client, post) in [
+            (&static_client, false),
+            (&helper_client, false),
+            (&static_client, true),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let uri: Arc<str> = format!("http://{}", listener.local_addr().unwrap()).into();
+            let request = async {
+                if post {
+                    let message = ClientJsonRpcMessage::request(
+                        ClientRequest::PingRequest(PingRequest::default()),
+                        RequestId::Number(1),
+                    );
+                    let PostResponse::Sse(events, _) = client
+                        .post_message(uri, message, None, None, HashMap::new())
+                        .await
+                        .unwrap()
+                    else {
+                        panic!("expected a POST SSE response");
+                    };
+                    events
+                } else {
+                    client
+                        .get_stream(uri, None, None, None, HashMap::new())
+                        .await
+                        .unwrap()
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let (_, mut events) = tokio::join!(serve_response(&listener, &response), request);
+                for retry in [Some(1000), Some(1000), Some(1250), None] {
+                    assert_eq!(events.next().await.unwrap().unwrap().retry, retry);
+                }
+                assert!(events.next().await.is_none());
+            })
+            .await
+            .unwrap();
+        }
     }
 
     #[tokio::test]
