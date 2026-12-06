@@ -242,6 +242,35 @@ fn named_options_preserve_types_delimiters_and_literal_values() {
 }
 
 #[test]
+fn bare_calls_respect_property_counts_and_schema_constraints() {
+    for (schema, empty) in [
+        (json!({"additionalProperties": {"type": "string"}}), true),
+        (json!({"minProperties": 0, "maxProperties": 3}), true),
+        (json!({"minProperties": 0.0, "maxProperties": 3.0}), true),
+        (json!({"maxProperties": 0.0}), true),
+        (json!({"properties": {"name": {"type": "string"}}}), false),
+        (
+            json!({"patternProperties": {"^name": {"type": "string"}}}),
+            false,
+        ),
+        (json!({"minProperties": 1}), false),
+        (json!({"maxProperties": -1}), false),
+        (json!({"maxProperties": 0.5}), false),
+        (json!({"required": ["name"]}), false),
+        (json!({"allOf": [{"type": "object"}]}), false),
+    ] {
+        let mut desc = descriptor();
+        desc["inputSchema"] = schema;
+        desc["inputSchema"]["type"] = json!("object");
+        let output = shell(&desc, &[]);
+        assert!(output.status.success());
+        let words = String::from_utf8(output.stdout).unwrap();
+        let expected = if empty { "--stdin-or-empty\0" } else { "-\0" };
+        assert!(words.ends_with(expected), "{words:?}");
+    }
+}
+
+#[test]
 fn recursive_references_require_explicit_json() {
     let desc = json!({"name":"example", "inputSchema":{
         "type":"object", "$defs":{"loop":{"$ref":"#/$defs/loop"}},

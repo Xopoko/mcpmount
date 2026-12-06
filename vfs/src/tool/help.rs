@@ -323,7 +323,9 @@ pub(super) fn defaults_to_empty_object(input: &Value) -> bool {
                     value.as_object().is_some_and(|p| p.is_empty())
                 }
                 "required" => value.as_array().is_some_and(Vec::is_empty),
-                "additionalProperties" => value.is_boolean(),
+                "additionalProperties" => value.is_boolean() || value.is_object(),
+                "minProperties" => value.as_f64() == Some(0.0),
+                "maxProperties" => value.as_f64().is_some_and(|n| n >= 0.0 && n.fract() == 0.0),
                 _ => false,
             })
         })
