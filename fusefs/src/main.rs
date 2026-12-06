@@ -62,13 +62,12 @@ fn mount(args: &[OsString]) -> Result<bool> {
     let rt = Runtime::new()?;
     let helper = std::env::current_exe()?;
     let path = std::env::var_os("PATH");
-    let interpreter = resolve_bash(Path::new("/bin/bash"), path.as_deref())
-        .context("no executable Bash interpreter for FUSE scripts (checked /bin/bash and PATH)")?;
-    let mut options = MountOptions::posix(&helper);
-    options.tools = ToolForm::Bash {
-        helper,
-        interpreter,
-    };
+    let mut options = MountOptions::posix(helper);
+    if let ToolForm::Bash { interpreter, .. } = &mut options.tools
+        && let Some(bash) = resolve_bash(interpreter, path.as_deref())
+    {
+        *interpreter = bash;
+    }
     options.request_timeout = request_timeout;
     let (vfs, sessions) = rt.block_on(Vfs::connect(servers, options, None))?;
     let fs = fs::Mount::new(vfs, rt.handle().clone());
@@ -137,7 +136,7 @@ mod tests {
 
     #[test]
     fn bash_resolution_prefers_executable_default_and_skips_non_executable_files() {
-        let root = std::env::temp_dir().join(format!("mcpfs-bash-{}", std::process::id()));
+        let root = Path::new("/tmp").join(format!("mcpfs-bash-{}", std::process::id()));
         fs::create_dir(&root).unwrap();
         let blocked = root.join("blocked");
         let usable = root.join("usable");
