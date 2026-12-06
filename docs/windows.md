@@ -75,6 +75,8 @@ The shim opens the published path with `GENERIC_READ` and `FILE_FLAG_OPEN_REPARS
 
 `mcpfs.exe` running under any tool name follows the Linux tool script. `--help` prints the help text. `--name VALUE` and `--name=VALUE` are typed by the descriptor table, and boolean flags may omit the value. `--pretty[=true|false]` and `--` work as on Linux, and one positional JSON object or JSON on stdin is accepted. When stdin is a console and the descriptor says `-`, the shim prompts for a JSON object and uses Ctrl-Z followed by Enter on a native console, or Ctrl-D on a Unix-style terminal. Output formatting and exit codes are the Linux helper's, via the shared `write_result`. Under `search.exe` it runs the Linux search command over the descriptor's index. A native console receives UTF-16 output through `WriteConsoleW` with its existing code page. Redirected output contains raw UTF-8 bytes.
 
+A successful tool result with no content or structured value prints `[]`. This includes replies with only `_meta`.
+
 With the test server, use `.\tools\do_stuff.exe '{"foo":17}'` in PowerShell 7.3 or later with default settings, or `.\tools\do_stuff.exe '{\"foo\":17}'` in Windows PowerShell 5.1, PowerShell 7.0 to 7.2 with default settings, and with `$PSNativeCommandArgumentPassing = 'Legacy'`.
 
 ## Build and test

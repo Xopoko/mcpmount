@@ -12,7 +12,7 @@ use rmcp::ClientHandler;
 use rmcp::model::{
     CallToolRequest, CallToolRequestParams, CallToolResult, ClientJsonRpcMessage, ClientRequest,
     ContentBlock, CustomRequest, DiscoverResult, ErrorData, GetExtensions, JsonRpcError,
-    ListResourcesRequest, ListToolsRequest, PaginatedRequestParams, ProtocolVersion,
+    ListResourcesRequest, ListToolsRequest, MetaObject, PaginatedRequestParams, ProtocolVersion,
     ReadResourceRequest, ReadResourceRequestParams, ReadResourceResult, RequestId,
     ResourceContents, ResourceUpdatedNotificationParam, ServerJsonRpcMessage, ServerNotification,
     ServerResult, SubscribeRequestParams, SubscriptionFilter, UnsubscribeRequestParams,
@@ -1320,10 +1320,23 @@ async fn call_tool(
         message.extensions_mut().insert(Arc::new(reservation));
     }
     let reply = request(client, message, request_timeout, cancelled).await?;
-    let ServerResult::CallToolResult(result) = reply else {
-        return Err(ServiceError::UnexpectedResponse);
-    };
-    Ok(result)
+    match reply {
+        ServerResult::CallToolResult(result) => Ok(result),
+        ServerResult::EmptyResult(_) => Ok(CallToolResult::default()),
+        // A contentless tool result with an explicit "complete" discriminator
+        // also decodes as a task acknowledgement.
+        ServerResult::TaskAckResult(ack) => Ok(CallToolResult::default().with_meta(ack.meta)),
+        ServerResult::CustomResult(custom) => {
+            if let Value::Object(mut fields) = custom.0
+                && fields.len() == 1
+                && let Some(Value::Object(meta)) = fields.remove("_meta")
+            {
+                return Ok(CallToolResult::default().with_meta(Some(MetaObject(meta))));
+            }
+            Err(ServiceError::UnexpectedResponse)
+        }
+        _ => Err(ServiceError::UnexpectedResponse),
+    }
 }
 
 #[cfg(test)]
@@ -1391,6 +1404,49 @@ mod tests {
             "resultType": "complete", "ttlMs": 0, "cacheScope": "private",
             "instructions": "Original discovery instructions",
         }})
+    }
+
+    #[tokio::test]
+    async fn contentless_tool_replies_produce_empty_json_arrays() {
+        let (client, mut server) = startup_pair();
+        let server = tokio::spawn(async move {
+            let id = expect_request(&mut server, "server/discover").await;
+            reply(&mut server, id, discover_reply()).await;
+            for result in [
+                json!({}),
+                json!({"_meta": {"fixture": true}}),
+                json!({"resultType": "complete"}),
+                json!({"_meta": {"fixture": true}}),
+                json!({"_meta": {}, "unknown": true}),
+            ] {
+                let id = expect_request(&mut server, "tools/call").await;
+                reply(&mut server, id, json!({"result": result})).await;
+            }
+            expect_disconnect(&mut server).await;
+        });
+        let service = connect_with_lifecycle(client, true).await.unwrap();
+        let client = service.peer();
+        let deadline = crate::DEFAULT_REQUEST_TIMEOUT;
+        for _ in 0..3 {
+            let (bytes, status) =
+                call(client, "tool", Map::new(), deadline, None, None, Vec::new())
+                    .await
+                    .unwrap();
+            assert_eq!(status.unwrap(), ToolStatus::Json);
+            assert_eq!(bytes, b"[]");
+        }
+        let meta = call_tool(client, "tool", Map::new(), deadline, None, None)
+            .await
+            .unwrap()
+            .meta
+            .unwrap();
+        assert_eq!(meta.0.get("fixture"), Some(&Value::Bool(true)));
+        assert!(matches!(
+            call_tool(client, "tool", Map::new(), deadline, None, None).await,
+            Err(ServiceError::UnexpectedResponse)
+        ));
+        service.cancel().await.unwrap();
+        server.await.unwrap();
     }
 
     fn rpc_error(code: i32, message: &str) -> Value {
