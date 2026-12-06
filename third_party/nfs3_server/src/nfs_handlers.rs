@@ -9,10 +9,13 @@ use tracing::{debug, error, trace, warn};
 
 use crate::context::RPCContext;
 use crate::nfs_ext::{BoundedEntryPlusList, CookieVerfExt};
-use crate::rpcwire::handle;
-use crate::rpcwire::messages::{HandleResult, IncomingRpcMessage};
+use crate::rpcwire::messages::{HandleResult, IncomingRpcMessage, MAX_REPLY_SIZE, take_opaque};
+use crate::rpcwire::{decode_arguments, handle};
 use crate::units::{GIBIBYTE, TEBIBYTE};
 use crate::vfs::{NextResult, NfsFileSystem, VFSCapabilities};
+
+// Every accepted RPC reply begins with six XDR words (including a null verifier).
+const MAX_REPLY_BODY: u32 = MAX_REPLY_SIZE - 24;
 
 #[allow(clippy::enum_glob_use)]
 pub async fn handle_nfs<T>(
@@ -41,38 +44,39 @@ where
         return message.into_error_reply(accept_stat_data::PROC_UNAVAIL);
     };
 
+    if let Err(error) = validate_opaque_arguments(proc, message.arguments()) {
+        debug!("Invalid {proc} arguments: {error}");
+        return message.into_error_reply(accept_stat_data::GARBAGE_ARGS);
+    }
+
     debug!("{proc}({})", message.xid());
     if context.vfs.capabilities() == VFSCapabilities::ReadOnly {
         macro_rules! read_only {
-            ($response:ident) => {
-                read_only!($response, Default::default())
-            };
-            ($response:ident, $failure:expr) => {
+            ($args:ty, $response:ident, $failure:expr) => {{
+                if let Err(stat) = decode_arguments::<$args>(message.arguments()) {
+                    return message.into_error_reply(stat);
+                }
                 return message
-                    .into_success_reply(&$response::Err((nfsstat3::NFS3ERR_ROFS, $failure)))
-            };
+                    .into_success_reply(&$response::Err((nfsstat3::NFS3ERR_ROFS, $failure)));
+            }};
         }
         match proc {
-            NFSPROC3_SETATTR => read_only!(SETATTR3res),
-            NFSPROC3_WRITE => read_only!(WRITE3res),
-            NFSPROC3_CREATE => read_only!(CREATE3res),
-            NFSPROC3_MKDIR => read_only!(MKDIR3res),
-            NFSPROC3_SYMLINK => read_only!(SYMLINK3res),
             NFSPROC3_MKNOD => read_only!(
+                MKNOD3args<'static>,
                 MKNOD3res,
                 MKNOD3resfail {
                     dir_wcc: wcc_data::default()
                 }
             ),
-            NFSPROC3_REMOVE => read_only!(REMOVE3res),
             NFSPROC3_RMDIR => read_only!(
+                RMDIR3args<'static>,
                 RMDIR3res,
                 RMDIR3resfail {
                     dir_wcc: wcc_data::default()
                 }
             ),
-            NFSPROC3_RENAME => read_only!(RENAME3res),
             NFSPROC3_LINK => read_only!(
+                LINK3args<'static>,
                 LINK3res,
                 LINK3resfail {
                     file_attributes: post_op_attr::None,
@@ -80,6 +84,7 @@ where
                 }
             ),
             NFSPROC3_COMMIT => read_only!(
+                COMMIT3args,
                 COMMIT3res,
                 COMMIT3resfail {
                     file_wcc: wcc_data::default()
@@ -113,6 +118,47 @@ where
             message.into_error_reply(accept_stat_data::PROC_UNAVAIL)
         }
     }
+}
+
+#[allow(clippy::enum_glob_use)]
+fn validate_opaque_arguments(proc: NFS_PROGRAM, mut input: &[u8]) -> anyhow::Result<()> {
+    use NFS_PROGRAM::*;
+
+    if proc == NFSPROC3_NULL {
+        return Ok(());
+    }
+    // All non-NULL procedures start with a file handle. Check every later
+    // variable-length field before handing the arguments to nfs3_types.
+    take_opaque(&mut input, usize::MAX)?;
+    match proc {
+        NFSPROC3_LOOKUP | NFSPROC3_CREATE | NFSPROC3_MKDIR | NFSPROC3_MKNOD | NFSPROC3_REMOVE
+        | NFSPROC3_RMDIR => {
+            take_opaque(&mut input, usize::MAX)?;
+        }
+        NFSPROC3_LINK => {
+            take_opaque(&mut input, usize::MAX)?;
+            take_opaque(&mut input, usize::MAX)?;
+        }
+        NFSPROC3_RENAME => {
+            take_opaque(&mut input, usize::MAX)?;
+            take_opaque(&mut input, usize::MAX)?;
+            take_opaque(&mut input, usize::MAX)?;
+        }
+        NFSPROC3_SYMLINK => {
+            take_opaque(&mut input, usize::MAX)?;
+            sattr3::unpack(&mut input)?;
+            take_opaque(&mut input, usize::MAX)?;
+        }
+        NFSPROC3_WRITE => {
+            // Offset, count and stable_how precede the opaque write data.
+            <[u8; 16]>::unpack(&mut input)?;
+            take_opaque(&mut input, usize::MAX)?;
+        }
+        NFSPROC3_NULL | NFSPROC3_GETATTR | NFSPROC3_SETATTR | NFSPROC3_ACCESS
+        | NFSPROC3_READLINK | NFSPROC3_READ | NFSPROC3_READDIR | NFSPROC3_READDIRPLUS
+        | NFSPROC3_FSSTAT | NFSPROC3_FSINFO | NFSPROC3_PATHCONF | NFSPROC3_COMMIT => {}
+    }
+    Ok(())
 }
 
 macro_rules! fh_to_id {
@@ -209,9 +255,11 @@ where
 {
     let handle = read3args.file;
     let id = fh_to_id!(context, &handle);
+    // Leave room for status, full post-op attributes, count, EOF and data length.
+    let count = read3args.count.min(MAX_REPLY_BODY - 104);
     match context
         .vfs
-        .read_with_attributes(&id, read3args.offset, read3args.count)
+        .read_with_attributes(&id, read3args.offset, count)
         .await
     {
         Ok((file_attributes, bytes, eof)) => {
@@ -260,7 +308,11 @@ where
     let handle = args.object;
     let mut access = args.access;
     let id = fh_to_id!(context, &handle);
-    let obj_attributes = post_attr!(context.vfs.getattr(&id).await, ACCESS3resfail::default());
+    let attr = context.vfs.getattr(&id).await;
+    if matches!(attr, Err(nfsstat3::NFS3ERR_STALE)) {
+        return ACCESS3res::Err((nfsstat3::NFS3ERR_STALE, ACCESS3resfail::default()));
+    }
+    let obj_attributes = post_attr!(attr, ACCESS3resfail::default());
 
     if !matches!(context.vfs.capabilities(), VFSCapabilities::ReadWrite) {
         access &= ACCESS3_READ | ACCESS3_LOOKUP | ACCESS3_EXECUTE;
@@ -396,14 +448,6 @@ where
     //
     //  The best solution is simply to really completely avoid sending
     //  BAD_COOKIE all together and to ignore the cookie mechanism.
-    //
-    // if args.cookieverf != cookieverf3::default() && args.cookieverf != dirversion {
-    // info!(" -- Dir version mismatch. Received {:?}", args.cookieverf);
-    // make_success_reply(xid).pack(output)?;
-    // nfsstat3::NFS3ERR_BAD_COOKIE.pack(output)?;
-    // dir_attr.pack(output)?;
-    // return Ok(());
-    // }
 
     // subtract off the final entryplus* field (which must be false) and the eof
     if args.maxcount < 128 {
@@ -412,7 +456,7 @@ where
         error!("readdirplus error {xid} --> {stat}");
         return READDIRPLUS3res::Err((stat, READDIRPLUS3resfail { dir_attributes }));
     }
-    let max_bytes_allowed = args.maxcount as usize - 128;
+    let max_bytes_allowed = args.maxcount.min(MAX_REPLY_BODY) as usize - 128;
 
     let iter = context.vfs.readdirplus(&dirid, args.cookie).await;
 
@@ -518,7 +562,8 @@ where
     };
 
     let empty_len = xid.packed_size() + resok.packed_size();
-    if empty_len > readdir3args.count as usize {
+    let count = readdir3args.count.min(MAX_REPLY_BODY) as usize;
+    if empty_len > count {
         // we have no space to write anything
         return READDIR3res::Err((
             nfsstat3::NFS3ERR_TOOSMALL,
@@ -527,7 +572,7 @@ where
             },
         ));
     }
-    let max_bytes_allowed = readdir3args.count as usize - empty_len;
+    let max_bytes_allowed = count - empty_len;
 
     let iter = context.vfs.readdir(&dirid, readdir3args.cookie).await;
     if let Err(stat) = iter {
@@ -1035,11 +1080,11 @@ where
     T: NfsFileSystem,
 {
     let id = fh_to_id!(context, &args.symlink);
-    let symlink_attributes =
-        post_attr!(context.vfs.getattr(&id).await, READLINK3resfail::default());
 
     match context.vfs.readlink(&id).await {
         Ok(data) => {
+            let symlink_attributes =
+                post_attr!(context.vfs.getattr(&id).await, READLINK3resfail::default());
             debug!("readlink success {xid} --> {data:?}");
             READLINK3res::Ok(READLINK3resok {
                 symlink_attributes,
@@ -1048,7 +1093,7 @@ where
         }
         Err(stat) => {
             error!("readlink error {xid} --> {stat}");
-            READLINK3res::Err((stat, READLINK3resfail { symlink_attributes }))
+            READLINK3res::Err((stat, READLINK3resfail::default()))
         }
     }
 }

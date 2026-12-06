@@ -11,12 +11,17 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use rmcp::model::{ClientJsonRpcMessage, ServerJsonRpcMessage};
+#[cfg(any(windows, target_os = "macos"))]
+use rmcp::model::{ClientNotification, GetExtensions};
 use rmcp::service::{RoleClient, ServiceRole};
 use rmcp::transport::{Transport, async_rw::AsyncRwTransport};
 use serde_json::Value;
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 use crate::catalog_result::CatalogRequests;
+
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) use write_order::{RequestWrite, SkippedWrite};
 
 /// Use the SDK's bounded newline transport with a raw result type so request
 /// correlation can select the decoder before the SDK interprets the response.
@@ -54,7 +59,7 @@ impl StdioTransport {
         #[cfg(windows)]
         let (mut child, job) = windows::job::Job::spawn(&mut command)?;
         #[cfg(target_os = "macos")]
-        command.process_group(0);
+        command.process_group(0).kill_on_drop(true);
         #[cfg(not(windows))]
         let mut child = command.spawn()?;
         #[cfg(target_os = "macos")]
@@ -70,7 +75,7 @@ impl StdioTransport {
             #[cfg(target_os = "macos")]
             group,
             #[cfg(any(windows, target_os = "macos"))]
-            write_order: write_order::WriteOrder::default(),
+            write_order: write_order::WriteOrder::new(),
         })
     }
 }
@@ -83,10 +88,27 @@ impl Transport<RoleClient> for StdioTransport {
         message: ClientJsonRpcMessage,
     ) -> impl Future<Output = io::Result<()>> + Send + 'static {
         self.catalog.sent(&message);
-        let write = self.transport.send(message);
         #[cfg(any(windows, target_os = "macos"))]
-        let write = self.write_order.queue(write);
-        write
+        {
+            if matches!(&message, ClientJsonRpcMessage::Notification(not)
+                if matches!(&not.notification, ClientNotification::CancelledNotification(cancel)
+                    if cancel.extensions.get::<SkippedWrite>().is_some()))
+            {
+                return futures::future::Either::Left(std::future::ready(Ok(())));
+            }
+            let request = match &message {
+                ClientJsonRpcMessage::Request(request) => {
+                    request.request.extensions().get::<RequestWrite>().cloned()
+                }
+                _ => None,
+            };
+            futures::future::Either::Right(
+                self.write_order
+                    .queue(request, self.transport.send(message)),
+            )
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        self.transport.send(message)
     }
 
     async fn receive(&mut self) -> Option<ServerJsonRpcMessage> {
@@ -103,6 +125,8 @@ impl Transport<RoleClient> for StdioTransport {
 
     #[cfg(not(target_os = "macos"))]
     async fn close(&mut self) -> io::Result<()> {
+        #[cfg(windows)]
+        self.write_order.close();
         let graceful = async {
             self.transport.close().await?;
             self.child.wait().await
@@ -123,16 +147,25 @@ impl Transport<RoleClient> for StdioTransport {
 
     #[cfg(target_os = "macos")]
     async fn close(&mut self) -> io::Result<()> {
+        self.write_order.close();
         let graceful = async {
             self.transport.close().await?;
             self.group.wait_for_exit().await
         };
         let outcome = tokio::time::timeout(Duration::from_secs(3), graceful).await;
         self.group.terminate();
-        let status = self.child.wait().await;
+        let kill = if matches!(outcome, Ok(Ok(()))) {
+            Ok(())
+        } else {
+            self.child.start_kill()
+        };
+        let status = tokio::time::timeout(Duration::from_secs(1), self.child.wait())
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "reaping stdio server timed out"))?
+            .map(|_| ());
         match outcome {
-            Ok(result) => result.and(status.map(|_| ())),
-            Err(_) => status.map(|_| ()),
+            Ok(result) => result.and(kill).and(status),
+            Err(_) => kill.and(status),
         }
     }
 }

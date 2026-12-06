@@ -298,12 +298,12 @@ impl Mountpoint {
             }
         };
         let original = Identity::of(&path.symlink_metadata()?);
-        let point = Self {
+        let mut point = Self {
             path,
             original,
             created,
         };
-        point.validate()?;
+        point.path = point.validate()?;
         Ok(point)
     }
 
@@ -311,13 +311,18 @@ impl Mountpoint {
         &self.path
     }
 
-    fn validate(&self) -> Result<()> {
+    fn validate(&self) -> Result<PathBuf> {
         ensure!(
             mount_table()?.iter().all(|entry| entry.path != self.path),
             "{} is already mounted",
             self.path.display()
         );
-        let info = self.path.symlink_metadata()?;
+        let dir = File::options()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(&self.path)
+            .with_context(|| format!("opening mountpoint directory {}", self.path.display()))?;
+        let info = dir.metadata()?;
         ensure!(
             info.is_dir() && info.uid() == uid(),
             "mountpoint must be a directory owned by this user"
@@ -326,26 +331,39 @@ impl Mountpoint {
             Identity::of(&info) == self.original,
             "mountpoint changed during startup"
         );
+        let mut path = [0; libc::MAXPATHLEN as usize];
+        // SAFETY: F_GETPATH writes a terminated path into a MAXPATHLEN buffer.
+        if unsafe { libc::fcntl(dir.as_raw_fd(), libc::F_GETPATH, path.as_mut_ptr()) } == -1 {
+            return Err(io::Error::last_os_error()).context("resolving the mountpoint path");
+        }
+        let path = PathBuf::from(std::ffi::OsStr::from_bytes(
+            unsafe { CStr::from_ptr(path.as_ptr()) }.to_bytes(),
+        ));
         ensure!(
-            self.path.read_dir()?.next().transpose()?.is_none(),
-            "{} is not empty",
-            self.path.display()
+            mount_table()?.iter().all(|entry| entry.path != path),
+            "{} is already mounted",
+            path.display()
         );
-        Ok(())
+        ensure!(
+            path.read_dir()?.next().transpose()?.is_none(),
+            "{} is not empty",
+            path.display()
+        );
+        Ok(path)
     }
 
     pub async fn mount(
         &self,
         source: &MountSource,
         stopping: &mut watch::Receiver<bool>,
-    ) -> Result<bool> {
+    ) -> Result<Option<PathBuf>> {
         if *stopping.borrow() {
-            return Ok(false);
+            return Ok(None);
         }
-        self.validate()?;
+        let path = self.validate()?;
         let mut child = Command::new("/sbin/mount_nfs")
             .args(["-o", &source.options, &source.name])
-            .arg(&self.path)
+            .arg(&path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -369,7 +387,7 @@ impl Mountpoint {
                     "{status}: {}",
                     String::from_utf8_lossy(&diagnostic).trim_end()
                 );
-                Ok(true)
+                Ok(Some(path))
             }
             outcome => {
                 // Reap the helper before looking for a partially completed mount.
@@ -378,7 +396,7 @@ impl Mountpoint {
                     .await
                     .context("stopping mount_nfs timed out")??;
                 ensure!(outcome.is_none(), "mount_nfs timed out");
-                Ok(false)
+                Ok(None)
             }
         }
     }
@@ -401,27 +419,34 @@ impl Drop for Mountpoint {
 pub struct MountSource {
     name: String,
     options: String,
+    funmount: Funmount,
 }
 
 impl MountSource {
-    pub fn new(path: &Path) -> Self {
+    pub fn new(path: &Path) -> Result<Self> {
         let path = path.to_str().expect("checked Unix socket path");
-        Self {
+        Ok(Self {
             name: format!("<{path}>:/"),
             options: format!("{MOUNT_OPTIONS},port={path},mountport={path}"),
-        }
+            funmount: descriptor_unmount()
+                .context("macOS does not provide funmount, required to unmount safely")?,
+        })
     }
 
     pub fn mounted(&self) -> io::Result<Option<Mounted>> {
         Ok(mount_table()?
             .into_iter()
             .find(|entry| entry.kind == b"nfs" && entry.source == self.name.as_bytes())
-            .map(|entry| Mounted { entry }))
+            .map(|entry| Mounted {
+                entry,
+                funmount: self.funmount,
+            }))
     }
 }
 
 pub struct Mounted {
     entry: MountEntry,
+    funmount: Funmount,
 }
 
 impl Mounted {
@@ -430,7 +455,11 @@ impl Mounted {
     }
 
     pub fn present(&self) -> io::Result<bool> {
-        Ok(mount_table()?.iter().any(|entry| {
+        Ok(self.current()?.is_some())
+    }
+
+    fn current(&self) -> io::Result<Option<MountEntry>> {
+        Ok(mount_table()?.into_iter().find(|entry| {
             entry.fsid == self.entry.fsid
                 && entry.kind == self.entry.kind
                 && entry.source == self.entry.source
@@ -440,35 +469,27 @@ impl Mounted {
     pub async fn unmount(&self) -> Result<()> {
         let mut ordinary = None;
         for force in [false, true] {
-            if !self.present()? {
+            let Some(entry) = self.current()? else {
                 return Ok(());
-            }
-            let result = if let Some(funmount) = descriptor_unmount() {
-                let path = self.entry.path.clone();
-                let fsid = self.entry.fsid;
-                timeout(
-                    UNMOUNT_TIMEOUT,
-                    tokio::task::spawn_blocking(move || unmount_fd(funmount, &path, fsid, force)),
-                )
-                .await
-                .context("unmount timed out")
-                .and_then(|joined| joined.context("unmount worker"))
-                .and_then(|result| result.context("unmounting by descriptor"))
-            } else {
-                let mut command = Command::new("/sbin/umount");
-                if force {
-                    command.arg("-f");
-                }
-                command.arg(&self.entry.path);
-                run(&mut command, UNMOUNT_TIMEOUT).await
             };
-            if !self.present()? {
+            let funmount = self.funmount;
+            let result = timeout(
+                UNMOUNT_TIMEOUT,
+                tokio::task::spawn_blocking(move || {
+                    unmount_fd(funmount, &entry.path, entry.fsid, force)
+                }),
+            )
+            .await
+            .context("unmount timed out")
+            .and_then(|joined| joined.context("unmount worker"))
+            .and_then(|result| result.context("unmounting by descriptor"));
+            let Some(current) = self.current()? else {
                 return Ok(());
-            }
+            };
             if force {
                 bail!(
                     "{} is still mounted after umount ({ordinary:?}) and forced umount ({result:?})",
-                    self.entry.path.display()
+                    current.path.display()
                 );
             }
             ordinary = Some(result);
@@ -505,21 +526,5 @@ fn unmount_fd(unmount: Funmount, path: &Path, fsid: Fsid, force: bool) -> io::Re
     if unsafe { unmount(fd, if force { libc::MNT_FORCE } else { 0 }) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(())
-}
-
-async fn run(command: &mut Command, deadline: Duration) -> Result<()> {
-    let output = timeout(
-        deadline,
-        command.stdin(Stdio::null()).kill_on_drop(true).output(),
-    )
-    .await
-    .context("mount command timed out")??;
-    ensure!(
-        output.status.success(),
-        "{}: {}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr).trim_end()
-    );
     Ok(())
 }

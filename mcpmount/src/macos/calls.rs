@@ -2,9 +2,12 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use mcpfs_ioctl::lookup::{Arguments, BUFFER_LIMIT, Call, Command, OpenName, Packet, WAIT_HOLD};
+use mcpfs_ioctl::lookup::{
+    Arguments, BUFFER_LIMIT, Call, Command, OpenName, OutputBuffer, Packet, ParsedArguments,
+    WAIT_HOLD,
+};
 use mcpfs_ioctl::{ByteBudget, ProtocolError};
-use mcpfs_vfs::{ToolOutput, Vfs};
+use mcpfs_vfs::Vfs;
 use nfs3_server::nfs3_types::nfs3::nfsstat3::{self, *};
 use tokio::sync::{Notify, Semaphore, oneshot};
 
@@ -28,8 +31,7 @@ struct Session {
 }
 
 impl Session {
-    fn close(&self) {
-        let mut state = self.state.lock().unwrap();
+    fn close(&self, state: &mut State) {
         state.closed = true;
         if let Some(cancel) = state.cancel.take() {
             let _ = cancel.send(());
@@ -120,19 +122,23 @@ impl Calls {
         Ok(())
     }
 
+    pub fn close(&self, id: u64) -> Result<u64, nfsstat3> {
+        let mut table = self.table.lock().unwrap();
+        if id <= ACK_ID || id >= table.next_id || Self::is_result(id) {
+            return Err(NFS3ERR_STALE);
+        }
+        if let Some(session) = table.sessions.remove(&id) {
+            session.close(&mut session.state.lock().unwrap());
+        }
+        Ok(ACK_ID)
+    }
+
     pub async fn command(
         &self,
         vfs: &Arc<Vfs>,
         id: u64,
         command: Command,
     ) -> Result<u64, nfsstat3> {
-        if command == Command::Close {
-            if let Some(session) = self.table.lock().unwrap().sessions.remove(&id) {
-                session.close();
-            }
-            return Ok(ACK_ID);
-        }
-
         let session = self.session(id)?;
         if matches!(command, Command::Wait(_)) {
             return self.wait(&session).await.map(|()| ACK_ID);
@@ -178,11 +184,11 @@ impl Calls {
                 let budget = self.budget.clone();
                 tokio::spawn(async move {
                     let _slot = slot;
-                    let result = invoke(vfs, session.ino, input, cancelled).await;
+                    let packet = invoke(vfs, session.ino, input, budget, cancelled).await;
                     let mut state = session.state.lock().unwrap();
                     state.cancel.take();
                     if !state.closed {
-                        state.call.finish(result, &budget, Instant::now());
+                        state.call.finish(packet, Instant::now());
                         session.ready.notify_waiters();
                     }
                 });
@@ -205,31 +211,49 @@ impl Calls {
             }
         }
         let _ = tokio::time::timeout(WAIT_HOLD, ready).await;
-        let state = session.state.lock().unwrap();
+        let mut state = session.state.lock().unwrap();
         if state.closed {
             return Err(NFS3ERR_STALE);
         }
-        state.call.packet().map(|_| ()).ok_or(NFS3ERR_NOENT)
+        if state.call.packet().is_none() {
+            return Err(NFS3ERR_NOENT);
+        }
+        state.call.waiting(Instant::now()).map_err(protocol_error)?;
+        Ok(())
     }
 
-    pub fn result<T>(&self, id: u64, read: impl FnOnce(&Packet) -> T) -> Result<T, nfsstat3> {
+    pub fn result<T>(
+        &self,
+        id: u64,
+        reading: bool,
+        project: impl FnOnce(&Packet) -> T,
+    ) -> Result<T, nfsstat3> {
         let session = self.session(id - 1)?;
-        let state = session.state.lock().unwrap();
+        let mut state = session.state.lock().unwrap();
         if state.closed {
             return Err(NFS3ERR_STALE);
         }
-        state.call.packet().map(read).ok_or(NFS3ERR_STALE)
+        let packet = if reading {
+            state.call.read_packet(Instant::now())
+        } else {
+            state.call.packet()
+        };
+        packet.map(project).ok_or(NFS3ERR_STALE)
     }
 
     pub fn expire(&self) {
+        self.expire_at(Instant::now());
+    }
+
+    fn expire_at(&self, now: Instant) {
         let mut table = self.table.lock().unwrap();
-        let now = Instant::now();
         table.sessions.retain(|_, session| {
-            let expired = session.state.lock().unwrap().call.expired(now);
-            if expired {
-                session.close();
+            let mut state = session.state.lock().unwrap();
+            if state.call.expired(now) {
+                session.close(&mut state);
+                return false;
             }
-            !expired
+            true
         });
     }
 
@@ -237,7 +261,7 @@ impl Calls {
         let mut table = self.table.lock().unwrap();
         table.closing = true;
         for (_, session) in table.sessions.drain() {
-            session.close();
+            session.close(&mut session.state.lock().unwrap());
         }
     }
 }
@@ -246,25 +270,35 @@ async fn invoke(
     vfs: Arc<Vfs>,
     ino: u64,
     input: Arguments,
+    budget: ByteBudget,
     mut cancelled: oneshot::Receiver<()>,
-) -> Result<ToolOutput, Packet> {
-    let parsed = tokio::task::spawn_blocking(move || {
-        serde_json::from_slice(input.bytes()).map(|arguments| (input, arguments))
-    });
-    let (_input, arguments) = tokio::select! {
-        _ = &mut cancelled => return Err(Packet::error(UNAVAILABLE)),
-        parsed = parsed => parsed
-            .map_err(|_| Packet::error(UNAVAILABLE))?
-            .map_err(|_| Packet::invalid_arguments())?,
+) -> Packet {
+    let parse_budget = budget.clone();
+    let ParsedArguments {
+        reservation,
+        value: arguments,
+    } = match tokio::task::spawn_blocking(move || input.parse(&parse_budget)).await {
+        Ok(Ok(parsed)) => parsed,
+        Ok(Err(packet)) => return packet,
+        Err(_) => return Packet::error(UNAVAILABLE),
     };
-    let fh = vfs
-        .open(ino)
-        .await
-        .map_err(|_| Packet::error(UNAVAILABLE))?
-        .fh;
-    let result = vfs.invoke_cancellable(ino, fh, arguments, cancelled).await;
+    let Ok(opened) = (tokio::select! {
+        biased;
+        _ = &mut cancelled => return Packet::error(UNAVAILABLE),
+        opened = vfs.open(ino) => opened,
+    }) else {
+        return Packet::error(UNAVAILABLE);
+    };
+    let fh = opened.fh;
+    let result = vfs
+        .invoke_cancellable_into(ino, fh, arguments, cancelled, OutputBuffer::new(budget))
+        .await;
     vfs.release(ino, fh);
-    result.map_err(|_| Packet::error(UNAVAILABLE))
+    drop(reservation);
+    result.map_or_else(
+        |_| Packet::error(UNAVAILABLE),
+        |(writer, status)| writer.finish(status),
+    )
 }
 
 fn protocol_error(error: ProtocolError) -> nfsstat3 {
@@ -272,5 +306,30 @@ fn protocol_error(error: ProtocolError) -> nfsstat3 {
         ProtocolError::InputTooLarge => NFS3ERR_FBIG,
         ProtocolError::BudgetExceeded => NFS3ERR_NOSPC,
         _ => NFS3ERR_INVAL,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mcpfs_ioctl::lookup::IDLE_LEASE;
+
+    #[test]
+    fn close_acknowledges_only_issued_session_ids() {
+        let calls = Calls::new();
+        let first = ACK_ID + 1;
+        assert!(matches!(calls.close(first), Err(NFS3ERR_STALE)));
+        let id = calls.open(OpenName { tool: 2, nonce: 0 }, 3).unwrap();
+        assert_eq!(id, first);
+        assert!(matches!(calls.close(id + 1), Err(NFS3ERR_STALE)));
+        assert!(matches!(calls.close(id + 2), Err(NFS3ERR_STALE)));
+        assert_eq!(calls.close(id).ok(), Some(ACK_ID));
+        assert_eq!(calls.close(id).ok(), Some(ACK_ID));
+        assert!(matches!(calls.check_dir(id), Err(NFS3ERR_STALE)));
+
+        let second = calls.open(OpenName { tool: 2, nonce: 1 }, 3).unwrap();
+        calls.expire_at(Instant::now() + IDLE_LEASE);
+        assert!(matches!(calls.check_dir(second), Err(NFS3ERR_STALE)));
+        assert_eq!(calls.close(second).ok(), Some(ACK_ID));
     }
 }

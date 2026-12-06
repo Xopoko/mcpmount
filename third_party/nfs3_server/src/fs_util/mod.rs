@@ -1,3 +1,4 @@
+// Modified in mcpmount, from nfs3_server.
 #![cfg_attr(target_os = "windows", allow(unused_imports))]
 
 pub(crate) mod metadata_ext;
@@ -43,10 +44,6 @@ pub fn exists_no_traverse(path: &Path) -> bool {
 const fn mode_unmask(mode: u32) -> u32 {
     // it is possible to create a file we cannot write to.
     // we force writable always.
-    // let mode = mode | 0x80;
-    // let mode = Permissions::from_mode(mode);
-    // mode.mode() & 0x1FF
-
     (mode | 0x80) & 0x1FF
 }
 

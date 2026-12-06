@@ -1,6 +1,8 @@
+// Modified in mcpmount, from nfs3_server.
 use std::sync::Arc;
 use std::time::Duration;
 
+use nfs3_types::rpc::auth_unix;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::context::RPCContext;
@@ -36,7 +38,7 @@ impl<T: NfsFileSystem + 'static> NfsStreamServer<T> {
         let context = RPCContext {
             local_port: 0,
             client_addr: "local stream".to_owned(),
-            auth: Default::default(),
+            auth: auth_unix::default(),
             vfs: self.fs.clone(),
             mount_signal: None,
             export_name: Arc::new("/".to_owned()),

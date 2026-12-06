@@ -1,18 +1,22 @@
+// Modified in mcpmount, from nfs3_server.
+use std::future::poll_fn;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
-use anyhow;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
-use tokio::sync::mpsc;
-use tracing::{debug, error, info};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::time::timeout;
+use tracing::{debug, info};
 
 use crate::context::RPCContext;
-use crate::rpcwire::{SocketMessageHandler, write_fragment};
+use crate::rpcwire::messages::{CompleteRpcMessage, HandleResult};
+use crate::rpcwire::{handle_rpc_message, write_fragment};
 use crate::transaction_tracker::{Cleaner, TransactionTracker};
-use crate::units::KIBIBYTE;
 use crate::vfs::adapters::ReadOnlyAdapter;
 use crate::vfs::{NfsFileSystem, NfsReadFileSystem};
 
@@ -43,62 +47,118 @@ pub fn generate_host_ip(hostnum: u16) -> String {
     )
 }
 
-/// processes an established socket
+const MAX_IN_FLIGHT: usize = 16;
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+
+type Reply = (CompleteRpcMessage, OwnedSemaphorePermit);
+
+/// Processes an established socket. Every handler is polled inside this future,
+/// so dropping it also drops any request still reading, executing, or writing.
 pub(crate) async fn process_socket<IO, T>(
-    mut socket: IO,
+    socket: IO,
     context: RPCContext<T>,
 ) -> Result<(), anyhow::Error>
 where
-    IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + 'static,
+    IO: AsyncRead + AsyncWrite + Unpin,
     T: NfsFileSystem + 'static,
 {
-    let (mut message_handler, mut socksend, mut msgrecvchan) =
-        SocketMessageHandler::new(context.clone());
+    let (reader, writer) = tokio::io::split(socket);
+    let permits = Arc::new(Semaphore::new(MAX_IN_FLIGHT));
+    let (send, receive) = mpsc::channel(MAX_IN_FLIGHT);
+    let read_eof = Arc::new(Notify::new());
+    let request_eof = read_eof.clone();
+    let serve = async move {
+        tokio::try_join!(
+            write_replies(writer, receive),
+            run_requests(reader, context, permits, send, request_eof),
+        )?;
+        Ok(())
+    };
+    tokio::pin!(serve);
+    tokio::select! {
+        result = &mut serve => result,
+        () = read_eof.notified_owned() => timeout(DRAIN_TIMEOUT, &mut serve).await?,
+    }
+}
 
-    tokio::spawn(async move {
-        loop {
-            if let Err(e) = message_handler.read().await {
-                debug!("Message loop broken due to {e}");
-                break;
-            }
-        }
-    });
-    let mut buf = vec![0u8; 128 * KIBIBYTE as usize].into_boxed_slice();
+async fn run_requests<T: NfsFileSystem + 'static>(
+    mut reader: impl AsyncRead + Unpin,
+    context: RPCContext<T>,
+    permits: Arc<Semaphore>,
+    replies: mpsc::Sender<Reply>,
+    read_eof: Arc<Notify>,
+) -> anyhow::Result<()> {
+    let mut handlers = Vec::new();
     loop {
-        tokio::select! {
-            result = socket.read(&mut buf) => {
-                match result {
-                    Ok(0) => {
-                        return Ok(());
-                    }
-                    Ok(n) => {
-                        let _ = socksend.write_all(&buf[..n]).await;
-                    }
-                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                    Err(e) => {
-                        debug!("Message handling closed : {e}");
-                        return Err(e.into());
-                    }
-                }
-            },
-            reply = msgrecvchan.recv() => {
-                match reply {
-                    Some(Err(e)) => {
-                        debug!("Message handling closed : {e}");
-                        return Err(e);
-                    }
-                    Some(Ok(msg)) => {
-                        if let Err(e) = write_fragment(&mut socket, msg).await {
-                            error!("Write error {e}");
-                        }
-                    }
-                    None => {
-                        return Err(anyhow::anyhow!("Unexpected socket context termination"));
-                    }
+        // Keep one read in progress even while all permits are held so EOF or
+        // a socket error can be noticed when there are no more queued requests.
+        let next = {
+            let reader = &mut reader;
+            let permits = permits.clone();
+            async move {
+                let Some(frame) = CompleteRpcMessage::recv(reader).await? else {
+                    return Ok::<_, io::Error>(None);
+                };
+                let permit = permits
+                    .acquire_owned()
+                    .await
+                    .expect("connection semaphore is open");
+                Ok(Some((frame, permit)))
+            }
+        };
+        tokio::pin!(next);
+        let frame = loop {
+            tokio::select! {
+                result = &mut next => break result?,
+                result = poll_fn(|cx| poll_handler(&mut handlers, cx)), if !handlers.is_empty() => {
+                    result?;
                 }
             }
+        };
+        let Some((frame, permit)) = frame else {
+            read_eof.notify_one();
+            break;
+        };
+        let context = context.clone();
+        let replies = replies.clone();
+        handlers.push(Box::pin(async move {
+            if let HandleResult::Reply(reply) = handle_rpc_message(context, frame).await? {
+                // Every queued reply owns a permit, so the queue has room for this one.
+                replies
+                    .try_send((reply, permit))
+                    .map_err(|_| anyhow::anyhow!("RPC reply queue unavailable"))?;
+            }
+            Ok::<_, anyhow::Error>(())
+        }));
+    }
+    while !handlers.is_empty() {
+        poll_fn(|cx| poll_handler(&mut handlers, cx)).await?;
+    }
+    Ok(())
+}
+
+fn poll_handler<F: Future>(
+    handlers: &mut Vec<Pin<Box<F>>>,
+    cx: &mut Context<'_>,
+) -> Poll<F::Output> {
+    for (index, handler) in handlers.iter_mut().enumerate() {
+        if let Poll::Ready(result) = handler.as_mut().poll(cx) {
+            drop(handlers.swap_remove(index));
+            return Poll::Ready(result);
         }
     }
+    Poll::Pending
+}
+
+async fn write_replies(
+    mut writer: impl AsyncWrite + Unpin,
+    mut replies: mpsc::Receiver<Reply>,
+) -> anyhow::Result<()> {
+    while let Some((reply, _permit)) = replies.recv().await {
+        timeout(WRITE_TIMEOUT, write_fragment(&mut writer, reply)).await??;
+    }
+    Ok(())
 }
 
 pub trait NFSTcp: Send + Sync {
@@ -316,3 +376,6 @@ impl<T: NfsFileSystem + 'static> NFSTcp for NFSTcpListener<T> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -2,6 +2,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
+use std::io::Write;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -9,12 +10,12 @@ use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use rmcp::ClientHandler;
 use rmcp::model::{
-    CallToolRequest, CallToolRequestParams, ClientJsonRpcMessage, ClientRequest, ContentBlock,
-    CustomRequest, DiscoverResult, ErrorData, JsonRpcError, ListResourcesRequest, ListToolsRequest,
-    PaginatedRequestParams, ProtocolVersion, ReadResourceRequest, ReadResourceRequestParams,
-    ReadResourceResult, RequestId, ResourceContents, ResourceUpdatedNotificationParam,
-    ServerJsonRpcMessage, ServerNotification, ServerResult, SubscribeRequestParams,
-    SubscriptionFilter, UnsubscribeRequestParams,
+    CallToolRequest, CallToolRequestParams, CallToolResult, ClientJsonRpcMessage, ClientRequest,
+    ContentBlock, CustomRequest, DiscoverResult, ErrorData, JsonRpcError, ListResourcesRequest,
+    ListToolsRequest, PaginatedRequestParams, ProtocolVersion, ReadResourceRequest,
+    ReadResourceRequestParams, ReadResourceResult, RequestId, ResourceContents,
+    ResourceUpdatedNotificationParam, ServerJsonRpcMessage, ServerNotification, ServerResult,
+    SubscribeRequestParams, SubscriptionFilter, UnsubscribeRequestParams,
 };
 use rmcp::service::{
     ClientInitializeError, ClientLifecycleMode, ClientServiceExt, NotificationContext, Peer,
@@ -34,11 +35,13 @@ use crate::cache::{self, Cache, Data, FetchTime, ReadInterests};
 use crate::catalog_budget::CatalogBudget;
 use crate::catalog_result::{LIST_SKILLS, RAW_CATALOG, READ_DIRECTORY};
 use crate::stdio::StdioTransport;
+#[cfg(any(windows, target_os = "macos"))]
+use crate::stdio::{RequestWrite, SkippedWrite};
 use crate::tree::{
     DESCRIPTION, Entry, FRONTMATTER, Kind, MIME, NAME, Paths, Resource, Tree, add_resource,
     add_skill_file,
 };
-use crate::{NamingPolicy, ToolOutput, ToolStatus, report};
+use crate::{NamingPolicy, ToolStatus, report};
 
 const SKILLS: &str = "io.modelcontextprotocol/skills";
 const WATCH_DEBOUNCE: Duration = Duration::from_millis(250);
@@ -974,6 +977,15 @@ async fn request(
     deadline: Duration,
     cancelled: Option<oneshot::Receiver<()>>,
 ) -> Result<ServerResult, ServiceError> {
+    #[cfg(any(windows, target_os = "macos"))]
+    let (request, write) = {
+        use rmcp::model::GetExtensions;
+
+        let mut request = request;
+        let write = RequestWrite::default();
+        request.extensions_mut().insert(write.clone());
+        (request, write)
+    };
     let closed = async {
         match cancelled {
             Some(cancelled) => {
@@ -1001,10 +1013,30 @@ async fn request(
             Err(_) => ("request timeout", ServiceError::Timeout { timeout: deadline }),
         },
     };
+    #[cfg(any(windows, target_os = "macos"))]
+    let skipped = write.skip_if_unstarted();
     if let Some(handle) = handle {
         // A stopped reader can hold the transport's write lock indefinitely.
         // Keep best-effort cancellation off the caller's deadline.
         tokio::spawn(async move {
+            #[cfg(any(windows, target_os = "macos"))]
+            if skipped {
+                use rmcp::model::{CancelledNotification, CancelledNotificationParam};
+
+                // Let rmcp remove its local responder. Stdio suppresses this
+                // notification for unwritten requests. HTTP still sends it.
+                let mut notification = CancelledNotification::new(CancelledNotificationParam::new(
+                    Some(handle.id),
+                    Some(reason.into()),
+                ));
+                notification.extensions.insert(SkippedWrite);
+                let _ = timeout(
+                    CANCEL_TIMEOUT,
+                    handle.peer.send_notification(notification.into()),
+                )
+                .await;
+                return;
+            }
             let _ = timeout(CANCEL_TIMEOUT, handle.cancel(Some(reason.into()))).await;
         });
     }
@@ -1086,38 +1118,62 @@ fn resource_data(
     })
 }
 
+pub(crate) type WrittenToolOutput<W> = (W, serde_json::Result<ToolStatus>);
+
 /// Perform one tool call and serialize the selected payload for the mount.
-pub(crate) async fn call(
+pub(crate) async fn call<W: Write + Send + 'static>(
     client: &Client,
     name: &str,
     args: Map<String, Value>,
     request_timeout: Duration,
     cancelled: Option<oneshot::Receiver<()>>,
-) -> Result<ToolOutput> {
+    mut writer: W,
+) -> Result<WrittenToolOutput<W>, tokio::task::JoinError> {
+    let result = call_tool(client, name, args, request_timeout, cancelled).await;
+    tokio::task::spawn_blocking(move || {
+        let status = match result {
+            Err(error) => write_call_error(&mut writer, error).map(|()| ToolStatus::Error),
+            Ok(result) if result.is_error == Some(true) => {
+                serde_json::to_writer(&mut writer, &result).map(|()| ToolStatus::Error)
+            }
+            Ok(result) => {
+                if let Some(value) = &result.structured_content {
+                    serde_json::to_writer(&mut writer, value).map(|()| ToolStatus::Json)
+                } else if let [ContentBlock::Text(text)] = result.content.as_slice()
+                    && text.annotations.is_none()
+                {
+                    serde_json::to_writer(&mut writer, &text.text).map(|()| ToolStatus::Text)
+                } else {
+                    serde_json::to_writer(&mut writer, &result.content).map(|()| ToolStatus::Json)
+                }
+            }
+        };
+        (writer, status)
+    })
+    .await
+}
+
+pub(crate) fn write_call_error(
+    writer: impl Write,
+    error: impl std::fmt::Display,
+) -> serde_json::Result<()> {
+    serde_json::to_writer(writer, &json!({"error": {"message": error.to_string()}}))
+}
+
+async fn call_tool(
+    client: &Client,
+    name: &str,
+    args: Map<String, Value>,
+    request_timeout: Duration,
+    cancelled: Option<oneshot::Receiver<()>>,
+) -> Result<CallToolResult, ServiceError> {
     let params = CallToolRequestParams::new(name.to_owned()).with_arguments(args);
     let message = ClientRequest::CallToolRequest(CallToolRequest::new(params));
     let reply = request(client, message, request_timeout, cancelled).await?;
     let ServerResult::CallToolResult(result) = reply else {
-        return Err(ServiceError::UnexpectedResponse.into());
+        return Err(ServiceError::UnexpectedResponse);
     };
-    tokio::task::spawn_blocking(move || {
-        let (bytes, status) = if result.is_error == Some(true) {
-            (serde_json::to_vec(&result), ToolStatus::Error)
-        } else if let Some(value) = &result.structured_content {
-            (serde_json::to_vec(value), ToolStatus::Json)
-        } else if let [ContentBlock::Text(text)] = result.content.as_slice()
-            && text.annotations.is_none()
-        {
-            (serde_json::to_vec(&text.text), ToolStatus::Text)
-        } else {
-            (serde_json::to_vec(&result.content), ToolStatus::Json)
-        };
-        Ok(ToolOutput {
-            bytes: bytes?,
-            status,
-        })
-    })
-    .await?
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -1474,17 +1530,18 @@ mod tests {
             .await
             .unwrap();
             assert!(tree.node(ROOT).unwrap().child("tools").is_some());
-            let result = call(
+            let (bytes, status) = call(
                 service.peer(),
                 "do_stuff",
                 Map::new(),
                 crate::DEFAULT_REQUEST_TIMEOUT,
                 None,
+                Vec::new(),
             )
             .await
             .unwrap();
-            assert_eq!(result.status, ToolStatus::Json);
-            assert_eq!(result.bytes, b"{}");
+            assert_eq!(status.unwrap(), ToolStatus::Json);
+            assert_eq!(bytes, b"{}");
             service.cancel().await.unwrap();
         });
     }
@@ -1585,18 +1642,29 @@ mod tests {
             let client = service.peer();
             let deadline = Duration::from_secs(1);
             let stalled = timeout(Duration::from_secs(10), lines.next_line());
-            let (result, marker) = tokio::join!(call(client, "do_stuff", Map::new(), deadline, None), stalled);
+            let (result, marker) = tokio::join!(
+                call_tool(client, "do_stuff", Map::new(), deadline, None),
+                stalled
+            );
             assert_eq!(marker.unwrap().unwrap().as_deref(), Some("stalled"));
             let Err(error) = result else {
                 panic!("expected the tool call to time out");
             };
-            assert!(
-                matches!(error.downcast_ref::<ServiceError>(), Some(ServiceError::Timeout { timeout }) if *timeout == deadline)
-            );
+            assert!(matches!(error, ServiceError::Timeout { timeout } if timeout == deadline));
 
             // The fixture is still holding the first POST before its headers.
-            let result = call(client, "lookup", Map::new(), crate::DEFAULT_REQUEST_TIMEOUT, None).await.unwrap();
-            assert_eq!(result.bytes, b"{}");
+            let (bytes, status) = call(
+                client,
+                "lookup",
+                Map::new(),
+                crate::DEFAULT_REQUEST_TIMEOUT,
+                None,
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(status.unwrap(), ToolStatus::Json);
+            assert_eq!(bytes, b"{}");
             service.cancel().await.unwrap();
         });
     }
@@ -1636,7 +1704,7 @@ mod tests {
         ]);
         let service = connect("stdio://", &command, None, &[]).await.unwrap();
         let (cancel, cancelled) = tokio::sync::oneshot::channel();
-        let invocation = call(
+        let invocation = call_tool(
             service.peer(),
             "do_stuff",
             Map::new(),
@@ -1655,8 +1723,8 @@ mod tests {
         .await
         .unwrap();
         assert!(matches!(
-            result.err().unwrap().downcast_ref::<ServiceError>(),
-            Some(ServiceError::Cancelled { reason }) if reason.as_deref() == Some("tool handle closed")
+            result,
+            Err(ServiceError::Cancelled { reason }) if reason.as_deref() == Some("tool handle closed")
         ));
         timeout(Duration::from_secs(3), async {
             loop {
@@ -1691,17 +1759,19 @@ mod tests {
             let cancelled = cancellable.then_some(live);
             let args = Map::from_iter([("data".into(), Value::String("x".repeat(1024 * 1024)))]);
             let result = timeout(
-                Duration::from_secs(2),
-                call(service.peer(), "do_stuff", args, deadline, cancelled),
+                Duration::from_secs(1),
+                call_tool(service.peer(), "do_stuff", args, deadline, cancelled),
             )
             .await
             .expect("tool call must return even if the stdio peer stopped reading");
             assert!(matches!(
-                result.err().unwrap().downcast_ref::<ServiceError>(),
-                Some(ServiceError::Timeout { timeout }) if *timeout == deadline
+                result,
+                Err(ServiceError::Timeout { timeout }) if timeout == deadline
             ));
             drop(sender);
         }
+        tokio::time::sleep(CANCEL_TIMEOUT).await;
+        assert!(!service.is_closed());
         timeout(Duration::from_secs(6), service.cancel())
             .await
             .unwrap()

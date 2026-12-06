@@ -4,6 +4,8 @@ use mcpfs_vfs::FileKind;
 use nfs3_server::nfs3_types::nfs3::{fileid3, nfsstat3};
 
 pub const ROOT: fileid3 = 1;
+const DOT: u64 = 1;
+const DOTDOT: u64 = DOT + 1;
 
 pub struct Entry {
     pub ino: u64,
@@ -79,22 +81,73 @@ impl Ids {
         }
     }
 
-    pub fn page(
-        &self,
+    pub fn page(&self, dir: fileid3, cookie: u64) -> Result<Listing, nfsstat3> {
+        let entry = self.dir(dir)?;
+        Listing::new(dir, entry.parent, cookie, entry.children.clone())
+    }
+}
+
+pub struct ListedEntry {
+    pub id: fileid3,
+    pub cookie: u64,
+    pub dot: Option<&'static [u8]>,
+}
+
+pub struct Listing {
+    dir: fileid3,
+    parent: fileid3,
+    dots: Range<u64>,
+    children: Range<fileid3>,
+}
+
+impl Listing {
+    pub fn new(
         dir: fileid3,
-        cookie: fileid3,
-        count: usize,
-    ) -> Result<(Range<fileid3>, bool), nfsstat3> {
-        let children = &self.dir(dir)?.children;
-        let start = if cookie == 0 {
-            children.start
-        } else if children.contains(&cookie) {
-            cookie + 1
-        } else {
-            return Err(nfsstat3::NFS3ERR_BAD_COOKIE);
+        parent: fileid3,
+        cookie: u64,
+        mut children: Range<fileid3>,
+    ) -> Result<Self, nfsstat3> {
+        let after_dots = DOTDOT + 1;
+        let start = match cookie {
+            0 => DOT,
+            DOT => DOTDOT,
+            DOTDOT => after_dots,
+            cookie if children.contains(&(cookie - 1)) => {
+                children.start = cookie;
+                after_dots
+            }
+            _ => return Err(nfsstat3::NFS3ERR_BAD_COOKIE),
         };
-        let end = start.saturating_add(count as u64).min(children.end);
-        Ok((start..end, end == children.end))
+        Ok(Self {
+            dir,
+            parent,
+            dots: start..after_dots,
+            children,
+        })
+    }
+}
+
+impl Iterator for Listing {
+    type Item = ListedEntry;
+
+    fn next(&mut self) -> Option<ListedEntry> {
+        if let Some(cookie) = self.dots.next() {
+            let (id, name): (_, &[u8]) = if cookie == DOT {
+                (self.dir, b".")
+            } else {
+                (self.parent, b"..")
+            };
+            return Some(ListedEntry {
+                id,
+                cookie,
+                dot: Some(name),
+            });
+        }
+        self.children.next().map(|id| ListedEntry {
+            id,
+            cookie: id + 1,
+            dot: None,
+        })
     }
 }
 
@@ -128,11 +181,20 @@ mod tests {
         assert_eq!(ids.entry(root_file).unwrap().ino, ids.entry(a).unwrap().ino);
         assert_eq!(ids.lookup(dir, b"..").unwrap(), ROOT);
         assert!(ids.lookup(dir, b"A").is_err());
-        assert_eq!(ids.page(dir, 0, 1).unwrap(), (a..b, false));
-        assert_eq!(ids.page(dir, a, 32).unwrap(), (b..b + 1, true));
-        assert_eq!(ids.page(dir, b, 32).unwrap(), (b + 1..b + 1, true));
+        let first = |dir, cookie| ids.page(dir, cookie).unwrap().next().unwrap();
+        let dot = first(dir, 0);
+        assert_eq!((dot.id, dot.dot), (dir, Some(b".".as_slice())));
+        let dotdot = first(dir, dot.cookie);
+        assert_eq!((dotdot.id, dotdot.dot), (ROOT, Some(b"..".as_slice())));
+        let a_entry = first(dir, dotdot.cookie);
+        assert_eq!(a_entry.id, a);
+        let b_entry = first(dir, a_entry.cookie);
+        assert_eq!(b_entry.id, b);
+        assert!(ids.page(dir, b_entry.cookie).unwrap().next().is_none());
+        assert_eq!(first(ROOT, 0).id, ROOT);
+        assert_eq!(first(ROOT, first(ROOT, 0).cookie).id, ROOT);
         assert!(matches!(
-            ids.page(dir, root_file, 1),
+            ids.page(dir, root_file + 1),
             Err(nfsstat3::NFS3ERR_BAD_COOKIE)
         ));
     }

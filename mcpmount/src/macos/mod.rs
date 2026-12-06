@@ -86,7 +86,7 @@ async fn mount(args: &[OsString]) -> Result<()> {
         .bind_control()
         .context("binding the control socket")?;
     let nfs = runtime_dir.bind_nfs().context("binding the NFS socket")?;
-    let source = MountSource::new(&runtime_dir.nfs_path());
+    let source = MountSource::new(&runtime_dir.nfs_path())?;
     let mut options = MountOptions::posix(helper);
     options.request_timeout = request_timeout;
     let limits = OpenLimits {
@@ -141,20 +141,20 @@ async fn serve(
     let mut mounted = None;
     let mut listener_exited = false;
     let result = async {
-        if !point
+        let Some(path) = point
             .mount(source, stop)
             .await
             .with_context(|| format!("mounting {}", point.path().display()))?
-        {
+        else {
             return Ok(());
-        }
+        };
         let entry = mounted.insert(
             source
                 .mounted()?
                 .context("NFS mount did not appear in the mount table")?,
         );
         ensure!(
-            entry.path() == point.path(),
+            entry.path() == path,
             "NFS mounted at an unexpected path {}",
             entry.path().display()
         );

@@ -200,16 +200,6 @@ fn batch_argument(line: &mut Vec<u16>, arg: &OsStr) -> io::Result<()> {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn cancellation_write_cannot_pass_a_queued_request() {
-        let mut order = super::super::write_order::WriteOrder::default();
-        let mut request = Box::pin(order.queue(async { Ok(()) }));
-        let mut cancel = Box::pin(order.queue(async { Ok(()) }));
-        assert!(futures::poll!(&mut cancel).is_pending());
-        request.as_mut().await.unwrap();
-        cancel.await.unwrap();
-    }
-
     #[test]
     fn resolves_windows_programs_in_path_and_extension_order() {
         let early = tempfile::tempdir().unwrap();

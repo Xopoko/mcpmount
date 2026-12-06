@@ -9,7 +9,7 @@ use tracing::{debug, error, warn};
 
 use crate::context::RPCContext;
 use crate::rpcwire::handle;
-use crate::rpcwire::messages::{HandleResult, IncomingRpcMessage};
+use crate::rpcwire::messages::{HandleResult, IncomingRpcMessage, take_opaque};
 use crate::vfs::NfsFileSystem;
 
 #[allow(clippy::enum_glob_use)]
@@ -38,6 +38,13 @@ where
         error!("invalid Mount Program number {}", call.proc);
         return message.into_error_reply(accept_stat_data::PROC_UNAVAIL);
     };
+
+    if matches!(proc, MOUNTPROC3_MNT | MOUNTPROC3_UMNT)
+        && let Err(error) = take_opaque(&mut message.arguments(), 1024)
+    {
+        debug!("Invalid {proc} path: {error}");
+        return message.into_error_reply(accept_stat_data::GARBAGE_ARGS);
+    }
 
     debug!("{proc}({})", message.xid());
     match proc {
@@ -123,8 +130,8 @@ where
 ///
 /// struct exportnode {
 /// dirpath  `ex_dir`;
-// groups   ex_groups;
-// exports  ex_next;
+/// groups   `ex_groups`;
+/// exports  `ex_next`;
 /// };
 ///
 /// DESCRIPTION

@@ -1,0 +1,88 @@
+#!/bin/bash
+# Build the macOS release of one commit:
+#   scripts/release-macos VERSION COMMIT OUTDIR
+# OUTDIR receives mcpmount-VERSION-aarch64-apple-darwin.zip and its SHA-256 file.
+# The executables are built offline with vendored Rust dependencies. The source
+# zip is produced by release-windows.
+# Needs Rust via rustup with the aarch64-apple-darwin target, Xcode command line
+# tools, and /usr/bin/python3.
+set -euo pipefail
+unset CDPATH
+if (( $# != 3 )); then
+  echo 'usage: release-macos VERSION COMMIT OUTDIR' >&2
+  exit 2
+fi
+version=$1
+commit=$2
+repo=$(cd -- "$(dirname -- "$0")/.." && pwd)
+mkdir -p -- "$3"
+out=$(cd -- "$3" && pwd)
+name=mcpmount-$version
+target=aarch64-apple-darwin
+zip=$name-$target.zip
+outputs=("$zip" "$zip.sha256")
+for file in "${outputs[@]}"; do
+  if [[ -e $out/$file || -L $out/$file ]]; then
+    echo "error: $out/$file already exists" >&2
+    exit 1
+  fi
+done
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+work=$(cd -- "$work" && pwd -P)
+src=$work/$name
+ready=$work/out
+mkdir "$ready"
+
+git -C "$repo" archive --prefix="$name/" "$commit" | tar -x -C "$work"
+if [[ ! -f $src/docs/macos.md ]]; then
+  echo "error: docs/macos.md is missing from commit $commit" >&2
+  exit 1
+fi
+mkdir -p "$src/.cargo"
+(cd "$src" && cargo vendor --locked --versioned-dirs vendor >.cargo/config.toml)
+/usr/bin/python3 -I "$src/scripts/third_party_notices.py" --target "$target" \
+  "$src" "$src/THIRD-PARTY-NOTICES.txt"
+
+export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$work=/build"
+export CARGO_TARGET_DIR="$work/target"
+(cd "$src" && cargo build --frozen --release --target "$target" -p mcpmount -p mcpfs)
+
+stage=$work/stage/$name
+mkdir -p "$stage/docs"
+bin=$CARGO_TARGET_DIR/$target/release
+cp "$bin/mcpmount" "$bin/mcpfs" "$src/LICENSE" "$src/NOTICE" "$src/README.md" \
+  "$src/THIRD-PARTY-NOTICES.txt" "$stage/"
+cp "$src/docs/macos.md" "$stage/docs/"
+
+for exe in "$stage/mcpmount" "$stage/mcpfs"; do
+  codesign --verify "$exe"
+done
+
+/usr/bin/python3 -I - "$stage" "$ready/$zip" "$work" "$HOME" <<'PY'
+from pathlib import Path
+import os
+import sys
+import zipfile
+
+stage = Path(sys.argv[1])
+out = sys.argv[2]
+paths = {path for supplied in sys.argv[3:] for path in (supplied, os.path.realpath(supplied))}
+executables = {stage / "mcpmount", stage / "mcpfs"}
+with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
+    for path in sorted(stage.rglob("*")):
+        if not path.is_file():
+            continue
+        data = path.read_bytes()
+        if path in executables:
+            for prefix in sorted(paths):
+                if prefix.encode("utf-8") in data or prefix.encode("utf-16-le") in data:
+                    sys.exit(f"error: {path.name} contains {prefix}")
+        info = zipfile.ZipInfo(path.relative_to(stage.parent).as_posix())
+        info.create_system = 3
+        info.external_attr = (0o100755 if path in executables else 0o100644) << 16
+        info.compress_type = zipfile.ZIP_DEFLATED
+        archive.writestr(info, data, compresslevel=9)
+PY
+(cd "$ready" && shasum -a 256 "$zip" >"$zip.sha256")
+mv -- "${outputs[@]/#/$ready/}" "$out/"

@@ -1,114 +1,191 @@
-use std::io::Cursor;
+// Modified in mcpmount, from nfs3_server.
+use std::io::{self, ErrorKind};
 
-use anyhow::bail;
+use anyhow::{bail, ensure};
 use nfs3_types::rpc::{
-    accept_stat_data, accepted_reply, auth_stat, call_body, fragment_header, msg_body, opaque_auth,
-    rejected_reply, reply_body, rpc_msg,
+    RPC_VERSION_2, accept_stat_data, accepted_reply, auth_flavor, auth_stat, auth_unix,
+    fragment_header, msg_body, opaque_auth, rejected_reply, reply_body, rpc_msg,
 };
-use nfs3_types::xdr_codec::{Pack, Unpack, Void};
+use nfs3_types::xdr_codec::{Opaque, Pack, Unpack, Void};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
-#[derive(Debug)]
-pub enum PackedRpcMessage {
-    Incomplete(IncompleteRpcMessage),
-    Complete(CompleteRpcMessage),
-}
+use crate::units::{KIBIBYTE, MEBIBYTE};
 
-impl PackedRpcMessage {
-    pub fn new() -> Self {
-        Self::Incomplete(IncompleteRpcMessage::default())
-    }
-    pub async fn recv(&mut self, input: &mut (impl AsyncRead + Unpin)) -> anyhow::Result<bool> {
-        match self {
-            Self::Incomplete(incomplete) => {
-                let eof = incomplete.recv(input).await?;
-                if eof {
-                    let data = std::mem::take(incomplete);
-                    *self = Self::Complete(CompleteRpcMessage(data.0));
-                }
-                Ok(eof)
-            }
-            Self::Complete(_) => Ok(true),
-        }
-    }
-}
-
-/// Contains collected RPC message fragments without their headers.
-#[derive(Default, Debug)]
-pub struct IncompleteRpcMessage(Vec<u8>);
-
-impl IncompleteRpcMessage {
-    async fn recv(&mut self, input: &mut (impl AsyncRead + Unpin)) -> anyhow::Result<bool> {
-        let mut header_buf = [0_u8; 4];
-        input.read_exact(&mut header_buf).await?;
-        let header: fragment_header = header_buf.into();
-        let prev_length = self.0.len();
-        let fragment_length = header.fragment_length() as usize;
-        self.0.resize(prev_length + fragment_length, 0);
-        input.read_exact(&mut self.0[prev_length..]).await?;
-
-        Ok(header.eof())
-    }
-}
+pub const MAX_REQUEST_SIZE: usize = 2048 * KIBIBYTE as usize;
+pub const MAX_REPLY_SIZE: u32 = 2 * MEBIBYTE;
+const MAX_AUTH_BODY: usize = 400;
+const MAX_MACHINE_NAME: usize = 255;
+const MAX_GIDS: usize = 16;
 
 #[derive(Debug)]
 pub struct CompleteRpcMessage(Vec<u8>);
 
 impl CompleteRpcMessage {
+    pub async fn recv(input: &mut (impl AsyncRead + Unpin)) -> io::Result<Option<Self>> {
+        match Self::read_record(input).await {
+            Err(error) if error.kind() == ErrorKind::UnexpectedEof => Ok(None),
+            result => result.map(Some),
+        }
+    }
+
+    async fn read_record(input: &mut (impl AsyncRead + Unpin)) -> io::Result<Self> {
+        let mut data = Vec::new();
+        loop {
+            let mut marker = [0; 4];
+            input.read_exact(&mut marker).await?;
+            let header: fragment_header = marker.into();
+            read_fragment(input, &mut data, header.fragment_length() as usize).await?;
+            if header.eof() {
+                return Ok(Self(data));
+            }
+        }
+    }
+
     pub fn into_inner(self) -> Vec<u8> {
         self.0
     }
 }
 
+async fn read_fragment(
+    input: &mut (impl AsyncRead + Unpin),
+    data: &mut Vec<u8>,
+    length: usize,
+) -> io::Result<()> {
+    let start = data.len();
+    let end = start
+        .checked_add(length)
+        .filter(|&size| size <= MAX_REQUEST_SIZE)
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "RPC record exceeds size limit"))?;
+    if end > data.capacity() {
+        let capacity = end.max(data.capacity() * 2).min(MAX_REQUEST_SIZE);
+        data.reserve_exact(capacity - start);
+    }
+    data.resize(end, 0);
+    input.read_exact(&mut data[start..]).await?;
+    Ok(())
+}
+
+#[derive(Debug)]
+pub struct CallHeader {
+    pub rpcvers: u32,
+    pub prog: u32,
+    pub vers: u32,
+    pub proc: u32,
+}
+
 pub struct IncomingRpcMessage {
     xid: u32,
-    body: call_body<'static>,
-    data: Option<Vec<u8>>,
-    message_start: usize, // offset of the start of the message in the data buffer
+    body: CallHeader,
+    auth: Result<Option<auth_unix>, auth_stat>,
+    data: Vec<u8>,
+    arguments_start: usize,
 }
 
 impl TryFrom<CompleteRpcMessage> for IncomingRpcMessage {
     type Error = anyhow::Error;
 
     fn try_from(packed: CompleteRpcMessage) -> Result<Self, Self::Error> {
-        let packed = packed.0;
-        let (rpc, pos) = match rpc_msg::unpack(&mut Cursor::new(&packed)) {
-            Ok(ok) => ok,
-            Err(err) => {
-                bail!("Failed to unpack RPC message: {err}");
-            }
+        let data = packed.0;
+        let mut input = data.as_slice();
+        let xid = u32::unpack(&mut input)?.0;
+        ensure!(
+            u32::unpack(&mut input)?.0 == 0,
+            "Expected RPC CALL for XID {xid}"
+        );
+        let rpcvers = u32::unpack(&mut input)?.0;
+        let mut body = CallHeader {
+            rpcvers,
+            prog: 0,
+            vers: 0,
+            proc: 0,
         };
-
-        let xid = rpc.xid;
-        let body = match rpc.body {
-            msg_body::CALL(call) => call,
-            msg_body::REPLY(_) => {
-                bail!("Expected a CALL message, got REPLY. XID: {xid}");
-            }
+        let auth = if rpcvers == RPC_VERSION_2 {
+            body.prog = u32::unpack(&mut input)?.0;
+            body.vers = u32::unpack(&mut input)?.0;
+            body.proc = u32::unpack(&mut input)?.0;
+            decode_auth(&mut input)
+        } else {
+            Ok(None)
         };
+        let arguments_start = data.len() - input.len();
 
         Ok(Self {
             xid,
             body,
-            data: Some(packed),
-            message_start: pos,
+            auth,
+            data,
+            arguments_start,
         })
     }
+}
+
+// nfs3_types 0.5.3 allocates opaque values before checking the bytes exist.
+pub fn take_opaque<'a>(input: &mut &'a [u8], max_len: usize) -> anyhow::Result<&'a [u8]> {
+    let len = u32::unpack(input)?.0 as usize;
+    ensure!(len <= max_len, "XDR opaque length exceeds limit");
+    let Some((body, tail)) = input.split_at_checked(len) else {
+        bail!("Truncated XDR opaque data");
+    };
+    *input = tail
+        .get(len.wrapping_neg() & 3..)
+        .ok_or_else(|| anyhow::anyhow!("Truncated XDR padding"))?;
+    Ok(body)
+}
+
+fn decode_auth(input: &mut &[u8]) -> Result<Option<auth_unix>, auth_stat> {
+    let credential = u32::unpack(input).map_err(|_| auth_stat::AUTH_BADCRED)?.0;
+    let credential_body = take_opaque(input, MAX_AUTH_BODY).map_err(|_| auth_stat::AUTH_BADCRED)?;
+    let verifier = u32::unpack(input).map_err(|_| auth_stat::AUTH_BADVERF)?.0;
+    take_opaque(input, MAX_AUTH_BODY).map_err(|_| auth_stat::AUTH_BADVERF)?;
+
+    if verifier != auth_flavor::AUTH_NULL as u32 {
+        return Err(auth_stat::AUTH_TOOWEAK);
+    }
+    match credential {
+        flavor if flavor == auth_flavor::AUTH_NULL as u32 => Ok(None),
+        flavor if flavor == auth_flavor::AUTH_UNIX as u32 => decode_auth_sys(credential_body)
+            .map(Some)
+            .map_err(|_| auth_stat::AUTH_BADCRED),
+        _ => Err(auth_stat::AUTH_TOOWEAK),
+    }
+}
+
+fn decode_auth_sys(mut input: &[u8]) -> anyhow::Result<auth_unix> {
+    let stamp = u32::unpack(&mut input)?.0;
+    let machinename = take_opaque(&mut input, MAX_MACHINE_NAME)?;
+    let uid = u32::unpack(&mut input)?.0;
+    let gid = u32::unpack(&mut input)?.0;
+    let count = u32::unpack(&mut input)?.0 as usize;
+    ensure!(
+        count <= MAX_GIDS && input.len() == count * 4,
+        "Invalid AUTH_SYS group array"
+    );
+    let gids = (0..count)
+        .map(|_| u32::unpack(&mut input).map(|(gid, _)| gid))
+        .collect::<Result<_, _>>()?;
+    Ok(auth_unix {
+        stamp,
+        machinename: Opaque::owned(machinename.to_vec()),
+        uid,
+        gid,
+        gids,
+    })
 }
 
 impl IncomingRpcMessage {
     pub const fn xid(&self) -> u32 {
         self.xid
     }
-    pub const fn body(&self) -> &call_body<'static> {
+    pub const fn body(&self) -> &CallHeader {
         &self.body
     }
 
-    pub const fn take_data(&mut self) -> Cursor<Vec<u8>> {
-        let data = self.data.take().expect("Data already taken");
-        let mut cursor = Cursor::new(data);
-        cursor.set_position(self.message_start as u64);
-        cursor
+    pub const fn take_auth(&mut self) -> Result<Option<auth_unix>, auth_stat> {
+        std::mem::replace(&mut self.auth, Ok(None))
+    }
+
+    pub fn arguments(&self) -> &[u8] {
+        &self.data[self.arguments_start..]
     }
 
     pub fn into_success_reply<T>(self, message: &T) -> anyhow::Result<HandleResult>
@@ -127,8 +204,6 @@ impl IncomingRpcMessage {
     }
 
     pub fn into_rpc_mismatch(self) -> anyhow::Result<HandleResult> {
-        use nfs3_types::rpc::RPC_VERSION_2;
-
         let reply =
             reply_body::MSG_DENIED(rejected_reply::rpc_mismatch(RPC_VERSION_2, RPC_VERSION_2));
 
@@ -168,13 +243,37 @@ fn pack<T>(rpc: &rpc_msg, message: &T) -> anyhow::Result<CompleteRpcMessage>
 where
     T: Pack + 'static,
 {
-    let size = rpc
+    let Some(size) = rpc
         .packed_size()
         .checked_add(message.packed_size())
-        .expect("Failed to calculate size");
+        .filter(|&size| size <= MAX_REPLY_SIZE as usize)
+    else {
+        bail!("RPC reply exceeds size limit");
+    };
 
-    let mut cursor = Cursor::new(Vec::with_capacity(size));
-    rpc.pack(&mut cursor)?;
-    message.pack(&mut cursor)?;
-    Ok(CompleteRpcMessage(cursor.into_inner()))
+    let mut data = vec![0; size];
+    let mut output = data.as_mut_slice();
+    rpc.pack(&mut output)?;
+    message.pack(&mut output)?;
+    ensure!(
+        output.is_empty(),
+        "RPC reply did not fill its declared size"
+    );
+    Ok(CompleteRpcMessage(data))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ErrorKind, MAX_REQUEST_SIZE, read_fragment};
+
+    #[tokio::test]
+    async fn oversized_fragment_does_not_grow_the_record_buffer() {
+        let mut data = vec![0; 4];
+        let capacity = data.capacity();
+        let mut input = tokio::io::empty();
+        let result = read_fragment(&mut input, &mut data, MAX_REQUEST_SIZE).await;
+        assert!(matches!(result, Err(error) if error.kind() == ErrorKind::InvalidData));
+        assert_eq!(data.len(), 4);
+        assert_eq!(data.capacity(), capacity);
+    }
 }

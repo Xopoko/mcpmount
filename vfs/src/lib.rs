@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::cache::{Cache, FetchTime};
@@ -633,7 +633,7 @@ impl Vfs {
         fh: u64,
         arguments: Map<String, Value>,
     ) -> Result<ToolOutput, FsError> {
-        self.invoke_inner(ino, fh, arguments, None).await
+        self.invoke_output(ino, fh, arguments, None).await
     }
 
     /// Invoke an open tool and send MCP cancellation when the adapter closes its handle.
@@ -644,16 +644,63 @@ impl Vfs {
         arguments: Map<String, Value>,
         cancelled: tokio::sync::oneshot::Receiver<()>,
     ) -> Result<ToolOutput, FsError> {
-        self.invoke_inner(ino, fh, arguments, Some(cancelled)).await
+        self.invoke_output(ino, fh, arguments, Some(cancelled))
+            .await
     }
 
-    async fn invoke_inner(
+    /// Invoke an open tool and serialize its result directly into the supplied writer.
+    pub async fn invoke_cancellable_into<W: Write + Send + 'static>(
+        &self,
+        ino: u64,
+        fh: u64,
+        arguments: Map<String, Value>,
+        cancelled: tokio::sync::oneshot::Receiver<()>,
+        writer: W,
+    ) -> Result<(W, Result<ToolStatus, serde_json::Error>), FsError> {
+        self.invoke_inner(ino, fh, arguments, Some(cancelled), writer)
+            .await?
+            .map_err(|_| FsError::Io)
+    }
+
+    async fn invoke_output(
         &self,
         ino: u64,
         fh: u64,
         arguments: Map<String, Value>,
         cancelled: Option<tokio::sync::oneshot::Receiver<()>>,
     ) -> Result<ToolOutput, FsError> {
+        // Keep serde_json::to_vec's initial capacity for callers that budget it.
+        const INITIAL_OUTPUT_CAPACITY: usize = 128;
+        let error = match self
+            .invoke_inner(
+                ino,
+                fh,
+                arguments,
+                cancelled,
+                Vec::with_capacity(INITIAL_OUTPUT_CAPACITY),
+            )
+            .await?
+        {
+            Ok((bytes, Ok(status))) => return Ok(ToolOutput { bytes, status }),
+            Ok((_, Err(error))) => anyhow::Error::from(error),
+            Err(error) => anyhow::Error::from(error),
+        };
+        let mut bytes = Vec::with_capacity(INITIAL_OUTPUT_CAPACITY);
+        mcp::write_call_error(&mut bytes, error).unwrap();
+        Ok(ToolOutput {
+            bytes,
+            status: ToolStatus::Error,
+        })
+    }
+
+    async fn invoke_inner<W: Write + Send + 'static>(
+        &self,
+        ino: u64,
+        fh: u64,
+        arguments: Map<String, Value>,
+        cancelled: Option<tokio::sync::oneshot::Receiver<()>>,
+        writer: W,
+    ) -> Result<Result<mcp::WrittenToolOutput<W>, tokio::task::JoinError>, FsError> {
         self.validate_tool(ino, fh)?;
         let node = self.node(ino)?;
         let Kind::Tool(tool) = &node.entry.kind else {
@@ -666,14 +713,12 @@ impl Vfs {
             arguments,
             self.request_timeout,
             cancelled,
+            writer,
         )
         .await;
         // A failed tool call may also have changed remote state.
         backend.cache.clear();
-        Ok(result.unwrap_or_else(|error| ToolOutput {
-            bytes: serde_json::to_vec(&json!({"error": {"message": error.to_string()}})).unwrap(),
-            status: ToolStatus::Error,
-        }))
+        Ok(result)
     }
 }
 

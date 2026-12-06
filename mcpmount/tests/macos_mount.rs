@@ -1,7 +1,8 @@
 #![cfg(target_os = "macos")]
 
 use std::fs::{self, File};
-use std::os::unix::fs::PermissionsExt;
+use std::io::{Read, Seek, SeekFrom};
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::thread;
@@ -11,6 +12,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 
 const ADAPTER: &str = env!("CARGO_BIN_EXE_mcpmount");
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
 
 fn build_helper() -> Result<()> {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
@@ -25,7 +27,7 @@ fn build_helper() -> Result<()> {
     if !cfg!(debug_assertions) {
         cargo.arg("--release");
     }
-    let output = cargo.output()?;
+    let output = command_output(&mut cargo, Duration::from_secs(300))?;
     let built = stdout(&output)?
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
@@ -63,6 +65,45 @@ fn eventually(timeout: Duration, mut ready: impl FnMut() -> Result<bool>) -> Res
     }
 }
 
+fn command_output(command: &mut Command, deadline: Duration) -> Result<Output> {
+    let name = format!("{command:?}");
+    let mut stdout = tempfile::tempfile_in("/tmp")?;
+    let mut stderr = tempfile::tempfile_in("/tmp")?;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(stdout.try_clone()?)
+        .stderr(stderr.try_clone()?)
+        .spawn()
+        .with_context(|| format!("starting {name}"))?;
+    let mut status = None;
+    if let Err(error) = eventually(deadline, || {
+        status = child.try_wait()?;
+        Ok(status.is_some())
+    }) {
+        let _ = child.kill();
+        return match eventually(Duration::from_secs(1), || Ok(child.try_wait()?.is_some())) {
+            Ok(()) => Err(error).with_context(|| format!("waiting for {name}")),
+            Err(reap) => bail!("waiting for {name}: {error}; reaping child: {reap}"),
+        };
+    }
+
+    fn read_output(file: &mut File) -> Result<Vec<u8>> {
+        file.seek(SeekFrom::Start(0))?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+    Ok(Output {
+        status: status.unwrap(),
+        stdout: read_output(&mut stdout)?,
+        stderr: read_output(&mut stderr)?,
+    })
+}
+
+fn run_command(command: &mut Command) -> Result<Output> {
+    command_output(command, COMMAND_TIMEOUT)
+}
+
 struct RunningMount {
     child: Child,
     root: PathBuf,
@@ -73,11 +114,19 @@ struct RunningMount {
 }
 
 impl RunningMount {
-    fn start(work: &Path, existing: bool) -> Result<Self> {
-        let root = work.join("mount point");
+    fn start(work: &Path, existing: bool, case_variant: bool) -> Result<Self> {
+        let parent = work.join("parent");
+        fs::create_dir(&parent)?;
+        let root = parent.join("Mount point");
         if existing {
             fs::create_dir(&root)?;
         }
+        let alias = parent.join("mount point");
+        let target = if case_variant && alias.is_dir() {
+            &alias
+        } else {
+            &root
+        };
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/mcp_server.py");
         let log = work.join("mount.log");
         let exit_marker = work.join("exited");
@@ -86,7 +135,7 @@ impl RunningMount {
         let child = Command::new(ADAPTER)
             .env("TMPDIR", &runtime_base)
             .args(["mount", "stdio://"])
-            .arg(&root)
+            .arg(target)
             .args(["--", "python3"])
             .arg(fixture)
             .args(["--wide-directory", "--exit-marker"])
@@ -137,10 +186,7 @@ impl RunningMount {
     }
 
     fn run(&self, path: &str, args: &[&str]) -> Result<Output> {
-        Ok(Command::new(self.root.join(path))
-            .args(args)
-            .stdin(Stdio::null())
-            .output()?)
+        run_command(Command::new(self.root.join(path)).args(args))
     }
 
     fn runtime_dirs(&self) -> Result<Vec<PathBuf>> {
@@ -171,9 +217,7 @@ impl RunningMount {
         ensure!(!is_mounted(&self.root)?, "NFS mount remains");
         ensure!(self.runtime_dirs()?.is_empty(), "socket directory remains");
         ensure!(self.exit_marker.is_file(), "fixture did not shut down");
-        let processes = Command::new("/bin/ps")
-            .args(["-ax", "-o", "command="])
-            .output()?;
+        let processes = run_command(Command::new("/bin/ps").args(["-ax", "-o", "command="]))?;
         ensure!(
             !stdout(&processes)?.contains(self.exit_marker.to_str().unwrap()),
             "fixture process remains"
@@ -199,10 +243,11 @@ impl Drop for RunningMount {
             return;
         }
         if self.child.try_wait().is_ok_and(|status| status.is_none()) {
-            let _ = Command::new("/bin/kill")
-                .arg("-TERM")
-                .arg(self.child.id().to_string())
-                .status();
+            let _ = run_command(
+                Command::new("/bin/kill")
+                    .arg("-TERM")
+                    .arg(self.child.id().to_string()),
+            );
             if eventually(Duration::from_secs(3), || {
                 Ok(self.child.try_wait()?.is_some())
             })
@@ -229,7 +274,7 @@ impl Drop for RunningMount {
 }
 
 fn is_mounted(path: &Path) -> Result<bool> {
-    let table = Command::new("/sbin/mount").output()?;
+    let table = run_command(&mut Command::new("/sbin/mount"))?;
     let target = format!(" on {} (", path.display());
     Ok(stdout(&table)?.lines().any(|entry| entry.contains(&target)))
 }
@@ -255,42 +300,66 @@ fn force_detach(path: &Path) -> Result<()> {
 }
 
 #[test]
+fn hung_command_reports_its_name() {
+    let error = command_output(
+        Command::new("/bin/sleep").arg("60"),
+        Duration::from_millis(50),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("/bin/sleep"));
+    assert!(format!("{error:#}").contains("timed out"));
+}
+
+#[test]
 #[ignore = "requires live NFS mounting on macOS and python3"]
 fn mounted_filesystem_and_shutdown() -> Result<()> {
     build_helper()?;
-    let wrong_pid = Command::new(ADAPTER)
-        .args(["unmount", &std::process::id().to_string()])
-        .output()?;
+    let wrong_pid =
+        run_command(Command::new(ADAPTER).args(["unmount", &std::process::id().to_string()]))?;
     assert!(!wrong_pid.status.success());
     for flag in ["--help", "-h"] {
-        let help = Command::new(ADAPTER).args(["mount", flag]).output()?;
+        let help = run_command(Command::new(ADAPTER).args(["mount", flag]))?;
         assert!(stdout(&help)?.contains("--command PROGRAM"));
     }
     let temp = tempfile::tempdir_in("/tmp")?;
     let work = temp.path().canonicalize()?;
+    let link = work.join("link");
+    let target = work.join("directory");
+    fs::create_dir(&target)?;
+    symlink(&target, &link)?;
+    let rejected = run_command(
+        Command::new(ADAPTER)
+            .args(["mount", "stdio://"])
+            .arg(&link)
+            .args(["--", "/usr/bin/false"]),
+    )?;
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("opening mountpoint directory"));
+    assert!(!is_mounted(&target)?);
     for (test, existing) in [
         ("pid", false),
         ("interrupt", false),
         ("external", true),
         ("hang", false),
+        ("rename", true),
+        ("rename-held", true),
+        ("case", true),
     ] {
         let dir = work.join(test);
         fs::create_dir(&dir)?;
-        let mut mount = RunningMount::start(&dir, existing)?;
+        let mut mount = RunningMount::start(&dir, existing, test == "case")?;
         match test {
             "pid" => {
-                let listing = Command::new("/bin/ls")
-                    .arg("-1")
-                    .arg(&mount.root)
-                    .output()?;
+                let listing = run_command(Command::new("/bin/ls").args(["-1"]).arg(&mount.root))?;
                 assert_eq!(
                     stdout(&listing)?.lines().collect::<Vec<_>>(),
                     ["resources", "search", "skills", "tools"]
                 );
-                let wide = Command::new("/bin/ls")
-                    .arg("-1")
-                    .arg(mount.root.join("resources/foo/wide"))
-                    .output()?;
+                let wide = run_command(
+                    Command::new("/bin/ls")
+                        .arg("-1")
+                        .arg(mount.root.join("resources/foo/wide")),
+                )?;
                 let wide = stdout(&wide)?.lines().collect::<Vec<_>>();
                 assert_eq!(wide.len(), 520);
                 assert!(wide[0].starts_with("entry_0000_") && wide[519].starts_with("entry_0519_"));
@@ -332,29 +401,42 @@ fn mounted_filesystem_and_shutdown() -> Result<()> {
                     "tools/do_stuff\n"
                 );
                 assert_eq!(mount.run("tools/fail", &["{}"])?.status.code(), Some(1));
-                let pipeline = Command::new("/bin/sh")
-                    .current_dir(&mount.root)
-                    .args(["-ec", r#"./tools/do_stuff '{"foo":19}' | cat"#])
-                    .output()?;
+                let pipeline = run_command(
+                    Command::new("/bin/sh")
+                        .current_dir(&mount.root)
+                        .args(["-ec", r#"./tools/do_stuff '{"foo":19}' | cat"#]),
+                )?;
                 assert_eq!(
                     serde_json::from_str::<Value>(stdout(&pipeline)?)?,
                     json!({"foo": 19})
                 );
-                stdout(
-                    &Command::new(ADAPTER)
+                stdout(&run_command(
+                    Command::new(ADAPTER)
                         .env_remove("TMPDIR")
-                        .args(["unmount", &mount.child.id().to_string()])
-                        .output()?,
-                )?;
+                        .args(["unmount", &mount.child.id().to_string()]),
+                )?)?;
             }
             "interrupt" => {
-                // Holding an FD makes ordinary umount fail and exercises the forced fallback.
+                // Holding an FD makes ordinary unmount fail and exercises MNT_FORCE.
                 let held = File::open(mount.root.join("search"))?;
-                stdout(
-                    &Command::new("/bin/kill")
-                        .args(["-INT", &mount.child.id().to_string()])
-                        .output()?,
-                )?;
+                stdout(&run_command(
+                    Command::new("/bin/kill").args(["-INT", &mount.child.id().to_string()]),
+                )?)?;
+                mount.wait_clean()?;
+                drop(held);
+                continue;
+            }
+            "rename" | "rename-held" => {
+                let held = (test == "rename-held")
+                    .then(|| File::open(&mount.root))
+                    .transpose()?;
+                let parent = dir.join("renamed");
+                fs::rename(mount.root.parent().unwrap(), &parent)?;
+                mount.root = parent.join(mount.root.file_name().unwrap());
+                assert!(is_mounted(&mount.root)?);
+                stdout(&run_command(
+                    Command::new("/bin/kill").args(["-TERM", &mount.child.id().to_string()]),
+                )?)?;
                 mount.wait_clean()?;
                 drop(held);
                 continue;
@@ -364,24 +446,20 @@ fn mounted_filesystem_and_shutdown() -> Result<()> {
                 let root = mount.root.clone();
                 let runtime = mount.runtime_dirs()?.pop().unwrap();
                 let fixture = mount.exit_marker.clone();
-                stdout(
-                    &Command::new("/bin/kill")
-                        .args(["-STOP", &pid.to_string()])
-                        .output()?,
-                )?;
+                stdout(&run_command(
+                    Command::new("/bin/kill").args(["-STOP", &pid.to_string()]),
+                )?)?;
                 drop(mount);
                 assert!(!is_mounted(&root)?);
                 assert!(!runtime.exists());
                 assert!(!root.exists());
                 eventually(Duration::from_secs(5), || Ok(fixture.is_file()))?;
-                let ps = Command::new("/bin/ps")
-                    .args(["-p", &pid.to_string()])
-                    .output()?;
+                let ps = run_command(Command::new("/bin/ps").args(["-p", &pid.to_string()]))?;
                 assert!(!ps.status.success(), "daemon process remains");
                 continue;
             }
             _ => {
-                stdout(&Command::new("/sbin/umount").arg(&mount.root).output()?)?;
+                stdout(&run_command(Command::new("/sbin/umount").arg(&mount.root))?)?;
             }
         }
         mount.wait_clean()?;

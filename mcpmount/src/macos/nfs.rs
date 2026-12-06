@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::ops::Range;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -18,14 +17,16 @@ use nfs3_server::vfs::{
 use tokio::sync::{Notify, Semaphore, watch};
 
 use super::calls::{ACK_ID, Calls, DIRECTORY_ID};
-use super::ids::{Ids, ROOT};
+use super::ids::{Ids, ListedEntry, Listing, ROOT};
 
 const FETCH_SLOTS: usize = 6;
+const FETCH_QUEUE: usize = 24;
 const SNAPSHOT_IDLE: Duration = Duration::from_secs(1);
 const HOLD: Duration = Duration::from_secs(3);
-// Darwin can back off between retries for 16 seconds. Preserve a fetched
-// snapshot until a waiting RPC has a chance to adopt it.
-const RETRY_WINDOW: Duration = Duration::from_secs(32);
+// With three 3-second holds and Darwin's 4, 8 and 16-second backoffs,
+// the last retry arrives around 37 seconds. Leave time to publish the result.
+const FETCH_WINDOW: Duration = Duration::from_secs(34);
+const RETRY_GRACE: Duration = Duration::from_secs(16 + 2);
 const MAX_READ: u32 = 1024 * 1024;
 
 struct Snapshot {
@@ -44,24 +45,85 @@ impl Drop for Snapshot {
 type FetchResult = Result<Arc<Snapshot>, nfsstat3>;
 
 struct Slot {
-    state: Mutex<SlotState>,
+    state: Mutex<SlotState<Arc<Snapshot>>>,
     ready: Notify,
+    deadline: Instant,
 }
 
-struct SlotState {
-    result: Option<FetchResult>,
+struct SlotState<T> {
+    result: Option<Result<T, nfsstat3>>,
     used: Instant,
-    deferred: bool,
+    retry_until: Instant,
 }
 
-impl SlotState {
-    fn fresh(&self, now: Instant) -> bool {
-        now.duration_since(self.used)
-            < if self.deferred {
-                RETRY_WINDOW
-            } else {
-                SNAPSHOT_IDLE
-            }
+impl<T: Clone> SlotState<T> {
+    fn reusable(&self, now: Instant) -> bool {
+        now < self.retry_until || now.duration_since(self.used) < SNAPSHOT_IDLE
+    }
+
+    fn adopt(&mut self, now: Instant, read: bool) -> Option<Result<T, nfsstat3>> {
+        let result = self.result.clone()?;
+        if result.is_ok() && (read || now < self.retry_until) {
+            // A successful retry must leave time for ACCESS and READ.
+            self.used = now;
+        }
+        Some(result)
+    }
+
+    fn defer(&mut self, now: Instant) {
+        self.retry_until = self.retry_until.max(now + RETRY_GRACE);
+    }
+
+    fn ready_snapshot(&self, now: Instant) -> Option<T> {
+        self.result
+            .as_ref()
+            .and_then(|result| result.as_ref().ok())
+            .filter(|_| self.reusable(now))
+            .cloned()
+    }
+}
+
+struct FetchQueue {
+    admitted: Arc<Semaphore>,
+    running: Arc<Semaphore>,
+}
+
+impl FetchQueue {
+    fn new(running: usize, queued: usize) -> Self {
+        Self {
+            admitted: Arc::new(Semaphore::new(running + queued)),
+            running: Arc::new(Semaphore::new(running)),
+        }
+    }
+
+    fn submit<T, F: Future<Output = Result<T, nfsstat3>>>(
+        &self,
+        deadline: Instant,
+        fetch: F,
+    ) -> Result<impl Future<Output = Result<T, nfsstat3>> + use<T, F>, nfsstat3> {
+        let pending = self
+            .admitted
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| NFS3ERR_IO)?;
+        let running = self.running.clone();
+        Ok(async move {
+            let _pending = pending;
+            tokio::time::timeout_at(deadline.into(), async move {
+                let _running = running.acquire_owned().await.map_err(|_| NFS3ERR_IO)?;
+                if Instant::now() >= deadline {
+                    return Err(NFS3ERR_IO);
+                }
+                let result = fetch.await;
+                if Instant::now() < deadline {
+                    result
+                } else {
+                    Err(NFS3ERR_IO)
+                }
+            })
+            .await
+            .map_err(|_| NFS3ERR_IO)?
+        })
     }
 }
 
@@ -73,9 +135,10 @@ pub struct Adapter {
     gid: u32,
     mounted: nfstime3,
     snapshots: Mutex<HashMap<u64, Arc<Slot>>>,
-    fetches: Arc<Semaphore>,
+    fetches: FetchQueue,
     stopping: watch::Sender<bool>,
     hold: Duration,
+    fetch_window: Duration,
 }
 
 impl Adapter {
@@ -95,19 +158,19 @@ impl Adapter {
             gid,
             mounted: nfs_time(SystemTime::now()),
             snapshots: Mutex::default(),
-            fetches: Arc::new(Semaphore::new(FETCH_SLOTS)),
+            fetches: FetchQueue::new(FETCH_SLOTS, FETCH_QUEUE),
             stopping: watch::channel(false).0,
             hold: HOLD.min(request_timeout),
+            fetch_window: FETCH_WINDOW.min(request_timeout),
         })
     }
 
     pub fn expire(&self) {
         self.calls.expire();
         let now = Instant::now();
-        self.snapshots
-            .lock()
-            .unwrap()
-            .retain(|_, slot| Arc::strong_count(slot) > 1 || slot.state.lock().unwrap().fresh(now));
+        self.snapshots.lock().unwrap().retain(|_, slot| {
+            Arc::strong_count(slot) > 1 || slot.state.lock().unwrap().reusable(now)
+        });
     }
 
     pub fn shutdown(&self) {
@@ -124,39 +187,30 @@ impl Adapter {
         let slot = {
             let mut snapshots = self.snapshots.lock().unwrap();
             let now = Instant::now();
-            let mut stale = false;
-            if let Some(slot) = snapshots.get(&ino) {
+            let pending = if let Some(slot) = snapshots.get(&ino) {
                 let mut state = slot.state.lock().unwrap();
                 match &state.result {
-                    None => {}
+                    None => Some(slot.clone()),
                     Some(result)
-                        if state.fresh(now) || result.as_ref().is_ok_and(|s| s.immutable) =>
+                        if state.reusable(now) || result.as_ref().is_ok_and(|s| s.immutable) =>
                     {
-                        let result = result.clone();
-                        if state.deferred || read {
-                            // A retried LOOKUP or GETATTR must also leave time
-                            // for the ensuing ACCESS and READ to adopt the data.
-                            state.used = now;
-                            state.deferred = false;
-                        }
-                        return result;
+                        return state.adopt(now, read).unwrap();
                     }
-                    Some(_) => stale = true,
+                    Some(_) => None,
                 }
-            }
-            if stale {
-                snapshots.remove(&ino);
-            }
-            if let Some(slot) = snapshots.get(&ino) {
-                slot.clone()
             } else {
+                None
+            };
+            if let Some(slot) = pending {
+                slot
+            } else {
+                snapshots.remove(&ino);
+                let deadline = now + self.fetch_window;
                 let resource = self.is_resource(ino)?;
-                let permit = if resource {
+                let fetch = if resource {
                     Some(
                         self.fetches
-                            .clone()
-                            .try_acquire_owned()
-                            .map_err(|_| NFS3ERR_JUKEBOX)?,
+                            .submit(deadline, open_snapshot(self.vfs.clone(), ino))?,
                     )
                 } else {
                     None
@@ -164,28 +218,26 @@ impl Adapter {
                 let slot = Arc::new(Slot {
                     state: Mutex::new(SlotState {
                         result: None,
-                        deferred: false,
+                        retry_until: now,
                         used: now,
                     }),
                     ready: Notify::new(),
+                    deadline,
                 });
                 snapshots.insert(ino, slot.clone());
                 let fetching = slot.clone();
                 let vfs = self.vfs.clone();
                 let mut stop = stop.clone();
                 tokio::spawn(async move {
-                    let _permit = permit;
                     let result = tokio::select! {
                         biased;
                         _ = stop.wait_for(|stop| *stop) => Err(NFS3ERR_IO),
-                        result = vfs.open(ino) => result
-                            .map(|opened| Arc::new(Snapshot {
-                                vfs,
-                                ino,
-                                fh: opened.fh,
-                                immutable: opened.immutable,
-                            }))
-                            .map_err(filesystem_error),
+                        result = async {
+                            match fetch {
+                                Some(fetch) => fetch.await,
+                                None => open_snapshot(vfs, ino).await,
+                            }
+                        } => result,
                     };
                     let mut state = fetching.state.lock().unwrap();
                     state.used = Instant::now();
@@ -196,25 +248,37 @@ impl Adapter {
             }
         };
         let ready = slot.ready.notified();
-        let pending = slot.state.lock().unwrap().result.is_none();
-        if pending {
-            tokio::select! {
-                _ = stop.wait_for(|stop| *stop) => return Err(NFS3ERR_IO),
-                _ = tokio::time::timeout(self.hold, ready) => {}
-            }
+        if let Some(result) = slot.state.lock().unwrap().adopt(Instant::now(), read) {
+            return result;
         }
+        let hold_until = slot.deadline.min(Instant::now() + self.hold);
+        tokio::select! {
+            _ = stop.wait_for(|stop| *stop) => return Err(NFS3ERR_IO),
+            _ = tokio::time::timeout_at(hold_until.into(), ready) => {}
+        }
+        let now = Instant::now();
         let mut state = slot.state.lock().unwrap();
-        if let Some(result) = &state.result {
-            let result = result.clone();
-            if state.deferred || read {
-                state.used = Instant::now();
-                state.deferred = false;
-            }
+        if let Some(result) = state.adopt(now, read) {
             result
+        } else if now >= slot.deadline {
+            Err(NFS3ERR_IO)
         } else {
-            state.deferred = true;
+            state.defer(now);
             Err(NFS3ERR_JUKEBOX)
         }
+    }
+
+    fn listing_attrs(&self, id: u64, ino: u64) -> Result<Option<fattr3>, nfsstat3> {
+        if !self.is_resource(ino)? {
+            return self.attrs(id, ino, None).map(Some);
+        }
+        let snapshot = self.snapshots.lock().unwrap().get(&ino).and_then(|slot| {
+            let state = slot.state.lock().unwrap();
+            state.ready_snapshot(Instant::now())
+        });
+        snapshot
+            .map(|snapshot| self.attrs(id, ino, Some(snapshot.fh)))
+            .transpose()
     }
 
     fn attrs(&self, id: u64, ino: u64, fh: Option<u64>) -> Result<fattr3, nfsstat3> {
@@ -275,6 +339,9 @@ impl Adapter {
                 self.ids.lookup(dir, name)
             };
         }
+        if dir > ACK_ID && !Calls::is_result(dir) && name == b"close" {
+            return self.calls.close(dir);
+        }
         self.calls.check_dir(dir)?;
         match name {
             b"." => return Ok(dir),
@@ -320,7 +387,7 @@ impl Adapter {
                 .map_err(filesystem_error)?;
             (attr, bytes.as_ref().to_vec())
         } else if Calls::is_result(id) {
-            self.calls.result(id, |packet| {
+            self.calls.result(id, true, |packet| {
                 (
                     self.attributes(id, FileKind::File, packet.size(), 0o400),
                     packet.read(offset, count),
@@ -374,7 +441,7 @@ impl NfsReadFileSystem for NfsAdapter {
             return fs.attrs(id, ino, snapshot.as_ref().map(|snapshot| snapshot.fh));
         }
         if Calls::is_result(id) {
-            return fs.calls.result(id, |packet| {
+            return fs.calls.result(id, false, |packet| {
                 fs.attributes(id, FileKind::File, packet.size(), 0o400)
             });
         }
@@ -417,13 +484,15 @@ impl NfsReadFileSystem for NfsAdapter {
     ) -> Result<impl ReadDirPlusIterator<Self::Handle>, nfsstat3> {
         let id = dir.as_u64();
         let children = if id < DIRECTORY_ID {
-            self.0.ids.page(id, cookie, usize::MAX)?.0
+            self.0.ids.page(id, cookie)?
         } else {
             self.0.calls.check_dir(id)?;
-            if cookie != 0 {
-                return Err(NFS3ERR_BAD_COOKIE);
-            }
-            0..0
+            let parent = if id == DIRECTORY_ID {
+                ROOT
+            } else {
+                DIRECTORY_ID
+            };
+            Listing::new(id, parent, cookie, 0..0)?
         };
         Ok(Entries {
             adapter: &self.0,
@@ -457,19 +526,25 @@ impl NfsReadFileSystem for NfsAdapter {
 
 struct Entries<'a> {
     adapter: &'a Adapter,
-    children: Range<u64>,
+    children: Listing,
 }
 
 impl Entries<'_> {
-    fn entry(&self, id: u64) -> Result<DirEntryPlus<FileHandleU64>, nfsstat3> {
-        let entry = self.adapter.ids.entry(id)?;
-        let attr = self.adapter.attrs(id, entry.ino, None)?;
-        let unknown_size = attr.size == 0 && self.adapter.is_resource(entry.ino)?;
+    fn entry(&self, entry: ListedEntry) -> Result<DirEntryPlus<FileHandleU64>, nfsstat3> {
+        let ListedEntry { id, cookie, dot } = entry;
+        let (name, name_attributes) = if id < DIRECTORY_ID {
+            let target = self.adapter.ids.entry(id)?;
+            let name = dot.map_or(target.name.as_slice(), |name| name).to_vec();
+            (name, self.adapter.listing_attrs(id, target.ino)?)
+        } else {
+            let attr = self.adapter.attributes(id, FileKind::Directory, 0, 0o500);
+            (dot.unwrap().to_vec(), Some(attr))
+        };
         Ok(DirEntryPlus {
             fileid: id,
-            name: filename3(Opaque::owned(entry.name.clone())),
-            cookie: id,
-            name_attributes: (!unknown_size).then_some(attr),
+            name: filename3(Opaque::owned(name)),
+            cookie,
+            name_attributes,
             name_handle: Some(id.into()),
         })
     }
@@ -485,6 +560,16 @@ impl ReadDirPlusIterator<FileHandleU64> for Entries<'_> {
             None => NextResult::Eof,
         }
     }
+}
+
+async fn open_snapshot(vfs: Arc<Vfs>, ino: u64) -> FetchResult {
+    let opened = vfs.open(ino).await.map_err(filesystem_error)?;
+    Ok(Arc::new(Snapshot {
+        vfs,
+        ino,
+        fh: opened.fh,
+        immutable: opened.immutable,
+    }))
 }
 
 fn filesystem_error(error: FsError) -> nfsstat3 {
@@ -503,5 +588,93 @@ fn nfs_time(time: SystemTime) -> nfstime3 {
     nfstime3 {
         seconds: u32::try_from(elapsed.as_secs()).unwrap_or(u32::MAX),
         nseconds: elapsed.subsec_nanos(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::sync::oneshot;
+
+    #[test]
+    fn concurrent_adoption_keeps_retry_protection_and_ready_zero_size() {
+        let start = Instant::now();
+        let mut state = SlotState {
+            result: None,
+            used: start,
+            retry_until: start,
+        };
+        assert_eq!(state.ready_snapshot(start), None);
+        state.defer(start + HOLD);
+        assert_eq!(state.ready_snapshot(start + HOLD), None);
+        state.used = start + Duration::from_secs(4);
+        state.result = Some(Ok(0));
+        assert_eq!(state.adopt(state.used, false).unwrap().ok(), Some(0));
+        assert_eq!(
+            state.ready_snapshot(start + Duration::from_secs(7)),
+            Some(0)
+        );
+        assert_eq!(state.ready_snapshot(start + HOLD + RETRY_GRACE), None);
+        state.used = start + HOLD + RETRY_GRACE;
+        state.result = Some(Err(NFS3ERR_IO));
+        assert_eq!(state.ready_snapshot(state.used), None);
+    }
+
+    #[tokio::test]
+    async fn queue_rejects_overflow_and_starts_queued_work_when_a_slot_frees() {
+        let queue = FetchQueue::new(1, 1);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (started, running) = oneshot::channel();
+        let (release, held) = oneshot::channel();
+        let first = tokio::spawn(
+            queue
+                .submit(deadline, async {
+                    started.send(()).unwrap();
+                    held.await.unwrap();
+                    Ok(())
+                })
+                .unwrap(),
+        );
+        running.await.unwrap();
+        let second = queue.submit(deadline, async { Ok(7) }).unwrap();
+        assert!(matches!(
+            queue.submit(deadline, async { Ok(()) }),
+            Err(NFS3ERR_IO)
+        ));
+        let second = tokio::spawn(second);
+        assert!(!second.is_finished());
+        release.send(()).unwrap();
+        assert!(first.await.unwrap().is_ok());
+        assert_eq!(second.await.unwrap().ok(), Some(7));
+    }
+
+    #[tokio::test]
+    async fn queue_wait_and_fetch_share_the_initial_deadline() {
+        let queue = FetchQueue::new(1, 1);
+        let (started, running) = oneshot::channel();
+        let first = tokio::spawn(
+            queue
+                .submit(Instant::now() + Duration::from_secs(5), async {
+                    started.send(()).unwrap();
+                    std::future::pending::<Result<(), nfsstat3>>().await
+                })
+                .unwrap(),
+        );
+        running.await.unwrap();
+        let deadline = Instant::now() + Duration::from_millis(10);
+        let queued = queue
+            .submit(deadline, async {
+                panic!("expired work must not reach the server");
+            })
+            .unwrap();
+        let queued: Result<(), _> = queued.await;
+        assert!(matches!(queued, Err(NFS3ERR_IO)));
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        let deadline = Instant::now() + Duration::from_millis(10);
+        let running = queue
+            .submit(deadline, std::future::pending::<Result<(), _>>())
+            .unwrap();
+        assert!(matches!(running.await, Err(NFS3ERR_IO)));
     }
 }

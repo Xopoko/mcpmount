@@ -1,17 +1,18 @@
-"""Write the notices for the Rust crates linked into the Windows executables.
+"""Write the notices for the Rust crates used to build the release executables.
 
-Usage: third_party_notices.py SOURCE_DIR OUTPUT_FILE
+Usage: third_party_notices.py [--target TRIPLE] SOURCE_DIR OUTPUT_FILE
 """
 
+import argparse
 import hashlib
 import json
 import os
 import re
 import subprocess
-import sys
 
-TARGET = "x86_64-pc-windows-msvc"
-HEADER = """\
+WINDOWS = "x86_64-pc-windows-msvc"
+MACOS = "aarch64-apple-darwin"
+WINDOWS_HEADER = """\
 mcpmount third-party notices
 
 mcpmount.exe and mcpfs.exe are built from the Rust crates below, including
@@ -26,13 +27,25 @@ mcpmount-VERSION-source.zip on https://github.com/Xopoko/mcpmount/releases
 next to the Windows zip. mcpmount.exe and that source taken as a whole are
 distributed under GPL-3.0.
 """
+MACOS_HEADER = """\
+mcpmount third-party notices
+
+mcpmount and mcpfs are built from the Rust crates below, including procedural
+macros that run only at build time. Each entry gives the crate's declared
+license and the license files shipped in its package. Neither executable links
+GPL code. mcpmount's own code is under the Apache License 2.0 in LICENSE, with
+the attribution in NOTICE.
+
+The complete source of each release, with every Rust dependency, is
+mcpmount-VERSION-source.zip on https://github.com/Xopoko/mcpmount/releases.
+"""
 WINFSP = "WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos, https://github.com/winfsp/winfsp"
 LICENSE_FILE = re.compile(r"^(licen[cs]e|copying|notice|unlicense|copyright)", re.I)
 
 
-def linked_crates(src):
+def linked_crates(src, target):
     meta = json.loads(subprocess.run(
-        ["cargo", "metadata", "--locked", "--format-version", "1", "--filter-platform", TARGET],
+        ["cargo", "metadata", "--locked", "--format-version", "1", "--filter-platform", target],
         cwd=src, capture_output=True, check=True).stdout)
     packages = {p["id"]: p for p in meta["packages"]}
     nodes = {n["id"]: n for n in meta["resolve"]["nodes"]}
@@ -49,10 +62,10 @@ def linked_crates(src):
     return sorted((packages[i] for i in seen - members), key=lambda p: (p["name"], p["version"]))
 
 
-def main(src, out):
-    crates = linked_crates(src)
+def main(src, out, target):
+    crates = linked_crates(src, target)
     texts = {}
-    lines = [HEADER]
+    lines = [WINDOWS_HEADER if target == WINDOWS else MACOS_HEADER]
     for p in crates:
         root = os.path.dirname(p["manifest_path"])
         files = sorted(f for f in os.listdir(root)
@@ -61,6 +74,8 @@ def main(src, out):
                   f"License: {p.get('license') or p.get('license_file') or 'not declared'}"]
         if p.get("repository"):
             lines.append(f"Repository: {p['repository']}")
+        if p["name"] == "nfs3_server" and p["source"] is None:
+            lines.append("Modified copy in third_party/nfs3_server; see its MODIFICATIONS.md for changes.")
         if not files and (p.get("license") or "").startswith("GPL-3.0"):
             lines.append("The crate package ships no license file. Full license text: LICENSE-GPL-3.0.txt.")
             if p["name"] in ("winfsp", "winfsp-sys"):
@@ -90,6 +105,10 @@ def main(src, out):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3:
-        sys.exit("usage: third_party_notices.py SOURCE_DIR OUTPUT_FILE")
-    main(sys.argv[1], sys.argv[2])
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--target", choices=(WINDOWS, MACOS), default=WINDOWS, metavar="TRIPLE",
+                        help="release target (default: %(default)s)")
+    parser.add_argument("source_dir", metavar="SOURCE_DIR")
+    parser.add_argument("output_file", metavar="OUTPUT_FILE")
+    args = parser.parse_args()
+    main(args.source_dir, args.output_file, args.target)

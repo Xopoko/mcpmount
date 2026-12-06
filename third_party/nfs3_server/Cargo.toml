@@ -95,7 +95,7 @@ version = "1.10"
 
 [dev-dependencies.tokio]
 version = "1.44.0"
-features = ["rt-multi-thread"]
+features = ["rt-multi-thread", "test-util"]
 default-features = false
 
 [dev-dependencies.tracing-subscriber]
