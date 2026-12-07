@@ -6,7 +6,7 @@ On Windows it mounts natively through [WinFsp](https://winfsp.dev/), and tools a
 
 mcpmount started as a Windows port of [openai/mcpfs](https://github.com/openai/mcpfs) and keeps its Linux adapters, invocation ABI and crate names. It is an independent project. It is not affiliated with or endorsed by OpenAI. Changes to the shared code, which also affect Linux, are listed in [Changes from upstream](#changes-from-upstream). The sections after the roadmap are adapted from the upstream documentation, where `mcpfs` names the upstream crates and commands that mcpmount keeps.
 
-**mcpmount is early software and is not production ready. Only use it with MCP servers you trust.** Mounting a server processes its catalog immediately, before you open a file or run a tool. A slow or faulty server can delay startup for every server on the same mount.
+**mcpmount is early software and is not production ready. Only use it with MCP servers you trust.** A tool on the read-only volume can still change data on the server. Use tool filters or `--policy-command` to limit which calls go through. Mounting a server processes its catalog immediately, before you open a file or run a tool. A slow or faulty server can delay startup for every server on the same mount.
 
 ## Windows
 
@@ -108,7 +108,6 @@ Tools are the Linux Bash scripts. `mcpfs` calls them through the mounted file sy
 - Servers taken from the existing configuration of Claude Code, Codex and other MCP clients.
 - OAuth sign-in for remote servers.
 - Servers that start, restart and refresh their catalog independently, without a remount.
-- A read-only mode and tool allowlists.
 - A published benchmark of tokens and answer accuracy against tools in context.
 
 ## Build
@@ -201,6 +200,22 @@ For each call the program receives one line of JSON on stdin and no arguments:
 ```
 
 `server` is `null` in the single-server form. Exit status 0 within 5 seconds allows the call. Any other status, a timeout or a failure to start the program blocks it, and the server never receives the request. The tool then fails with `denied by policy:` and the first line of the program's stdout, up to 512 characters. The program does not see `MCPFS_BEARER_TOKEN` or the variables named by `--bearer-token-env`, and its stderr is discarded. Cancelling the tool call stops the program.
+
+### Tool filters
+
+Put filters after the mountpoint in the single-server form, before `--` for stdio. In the named form, put them after that server's `--server NAME URI` and before its `--command`.
+
+- Repeat `--allow-tool PATTERN` to mount only tools that match at least one allow pattern.
+- Repeat `--deny-tool PATTERN` to hide tools that match any deny pattern. Deny wins over allow.
+- Use `--read-only-tools` once per server to mount only tools whose `annotations.readOnlyHint` is `true`. The server sets this hint, and mcpmount does not verify it. A server you do not trust can mark a write tool as read-only.
+
+Patterns match the full MCP tool name before filename escaping. `*` matches any number of characters, including zero. `?` matches one Unicode scalar. All other characters are literal. Matching is case-sensitive, with no escaping or character classes. Quote patterns so the shell passes them as written.
+
+```bash
+mcpmount mount https://example.com/mcp /tmp/mcp --allow-tool 'list_*' --allow-tool 'get_*'
+```
+
+Filters decide which tools are mounted. Resources and skills are unchanged. `--policy-command` can still check each call.
 
 ## Serve a virtio-fs share
 
@@ -403,6 +418,7 @@ Shared code, which also changes Linux:
 - A `nextCursor` that is neither a string nor null fails the listing instead of ending it. From [openai/mcpfs#18](https://github.com/openai/mcpfs/pull/18).
 - `--bearer-token-command PROGRAM` gets an HTTP server's bearer token from a program, keeps it until it expires and renews it after an HTTP 401, as described in [Bearer token command](#bearer-token-command). From [openai/mcpfs#26](https://github.com/openai/mcpfs/pull/26).
 - `--policy-command PROGRAM` lets a program allow or block each tool call, as described in [Tool call policy](#tool-call-policy). From [openai/mcpfs#25](https://github.com/openai/mcpfs/pull/25).
+- Per-server [tool filters](#tool-filters) control which tools appear on the mount.
 - The single-server form rejects `stdio://` without `-- PROGRAM` and a `--` after an HTTP URI, as the named form does. From [openai/mcpfs#17](https://github.com/openai/mcpfs/pull/17).
 - A resource read whose bytes are unchanged keeps the MIME type of the previous read when the server omits it. From [openai/mcpfs#16](https://github.com/openai/mcpfs/pull/16).
 - Named options are derived from a tool schema whose root is a local `$ref` and from `allOf` branches with compatible types. From [openai/mcpfs#23](https://github.com/openai/mcpfs/pull/23) and [openai/mcpfs#24](https://github.com/openai/mcpfs/pull/24).

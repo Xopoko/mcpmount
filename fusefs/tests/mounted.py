@@ -432,6 +432,10 @@ def main():
         with mounted(Path(tmp) / "empty", server_args=("--empty-lists",)) as root:
             assert {p.name for p in root.iterdir()} == {"search"}
             assert run_search(root, "lookup") == []
+        with mounted(Path(tmp) / "filtered", ("--deny-tool", "do_stuff")) as root:
+            assert not (root / "tools/do_stuff").exists()
+            assert (root / "tools/lookup").is_file()
+            assert run_search(root, "--tools", "do_stuff") == []
         for protocol in ("--modern", "--legacy"):
             with mounted(Path(tmp) / protocol, server_args=("--watch", protocol)) as root:
                 check_resource_notifications(root)

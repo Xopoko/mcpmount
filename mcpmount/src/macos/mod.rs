@@ -20,10 +20,10 @@ use self::nfs::{Adapter, NfsAdapter};
 use self::system::{MountSource, Mountpoint, RuntimeDir, Signals};
 
 const USAGE: &str = "\
-mcpmount mount [--policy-command PROGRAM] [--request-timeout SECONDS] URI MOUNTPOINT [--resource URI]... [--bearer-token-command PROGRAM]
-mcpmount mount [--policy-command PROGRAM] stdio:// MOUNTPOINT [OPTIONS] -- PROGRAM [ARGS...]
-mcpmount mount [--policy-command PROGRAM] [--request-timeout SECONDS] MOUNTPOINT --server NAME URI [--resource URI]... [--bearer-token-env VAR | --bearer-token-command PROGRAM] [--request-timeout SECONDS] [--server NAME URI ...]...
-mcpmount mount [--policy-command PROGRAM] MOUNTPOINT --server NAME stdio:// [OPTIONS] --command PROGRAM [ARGS...]
+mcpmount mount [--policy-command PROGRAM] [--request-timeout SECONDS] URI MOUNTPOINT [--resource URI]... [--bearer-token-command PROGRAM] [TOOL FILTERS]
+mcpmount mount [--policy-command PROGRAM] stdio:// MOUNTPOINT [OPTIONS] [TOOL FILTERS] -- PROGRAM [ARGS...]
+mcpmount mount [--policy-command PROGRAM] [--request-timeout SECONDS] MOUNTPOINT --server NAME URI [--resource URI]... [--bearer-token-env VAR | --bearer-token-command PROGRAM] [--request-timeout SECONDS] [TOOL FILTERS] [--server NAME URI ...]...
+mcpmount mount [--policy-command PROGRAM] MOUNTPOINT --server NAME stdio:// [OPTIONS] [TOOL FILTERS] --command PROGRAM [ARGS...]
 mcpmount unmount PID
 
 MOUNTPOINT is an empty directory owned by the current user or a new directory inside an existing directory.
@@ -31,6 +31,7 @@ The mount runs in the foreground. Press Ctrl+C, use unmount PID, or run umount M
 --request-timeout SECONDS sets the resource and tool request timeout (default 5 seconds).
 Within a named server's options it overrides the mount default for that server.
 --policy-command reads each tool call as JSON on stdin. Exit status 0 allows it.
+Tool filters per server: [--allow-tool PATTERN]... [--deny-tool PATTERN]... [--read-only-tools]
 In a named mount, --command consumes arguments up to the next --server.";
 
 pub fn run() -> Result<()> {

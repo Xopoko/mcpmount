@@ -9,6 +9,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
+use crate::tool_filter::ToolFilter;
 use crate::{DEFAULT_REQUEST_TIMEOUT, NamingPolicy, ToolForm, credential, mcp, policy, tree};
 
 pub(crate) const LEGACY_TOKEN_ENV: &str = "MCPFS_BEARER_TOKEN";
@@ -17,6 +18,7 @@ pub struct Server {
     name: Option<String>,
     uri: String,
     resources: Vec<String>,
+    tool_filter: ToolFilter,
     token_env: Option<String>,
     request_timeout: Option<Duration>,
     token_command: Option<PathBuf>,
@@ -37,6 +39,7 @@ impl Server {
             name,
             uri,
             resources: Vec::new(),
+            tool_filter: ToolFilter::default(),
             token_env: None,
             request_timeout: None,
             token_command: None,
@@ -56,6 +59,29 @@ impl Server {
                 [flag, value, tail @ ..] if flag == "--resource" => {
                     let resource = value.to_str().context("resource URI must be UTF-8")?;
                     server.resources.push(resource.into());
+                    options = tail;
+                }
+                [flag, ..] if flag == "--allow-tool" || flag == "--deny-tool" => {
+                    let patterns = if flag == "--allow-tool" {
+                        &mut server.tool_filter.allow
+                    } else {
+                        &mut server.tool_filter.deny
+                    };
+                    let [_, value, tail @ ..] = options else {
+                        bail!("{} requires a pattern", flag.to_string_lossy());
+                    };
+                    let pattern = value
+                        .to_str()
+                        .filter(|pattern| !pattern.is_empty())
+                        .with_context(|| {
+                            format!("{} requires a pattern", flag.to_string_lossy())
+                        })?;
+                    patterns.push(pattern.into());
+                    options = tail;
+                }
+                [flag, tail @ ..] if flag == "--read-only-tools" => {
+                    ensure!(!server.tool_filter.read_only, "duplicate --read-only-tools");
+                    server.tool_filter.read_only = true;
                     options = tail;
                 }
                 [flag, value, tail @ ..]
@@ -319,7 +345,13 @@ async fn start_server(
     let discover = async {
         tokio::time::timeout(
             mcp::TIMEOUT,
-            mcp::catalog(service.peer(), &server.resources, tools, paths),
+            mcp::catalog(
+                service.peer(),
+                &server.resources,
+                &server.tool_filter,
+                tools,
+                paths,
+            ),
         )
         .await?
     };
@@ -538,6 +570,129 @@ mod tests {
         assert_eq!(remote.resources, ["file://b"]);
         assert_eq!(remote.token_env.as_deref(), Some("MCP_REMOTE_TOKEN"));
         assert!(remote.command.is_empty());
+    }
+
+    #[test]
+    fn single_http_server_accepts_repeated_tool_patterns() {
+        let args = [
+            "https://example.test/mcp",
+            "/mount",
+            "--allow-tool",
+            "list_*",
+            "--deny-tool",
+            "*_private",
+            "--allow-tool",
+            "get_*",
+            "--deny-tool",
+            "bad/?",
+            "--read-only-tools",
+        ]
+        .map(OsString::from);
+        let (_, servers, _) = parse_mount(&args).unwrap();
+        let filter = &servers[0].tool_filter;
+        assert_eq!(filter.allow, ["list_*", "get_*"]);
+        assert_eq!(filter.deny, ["*_private", "bad/?"]);
+        assert!(filter.read_only);
+    }
+
+    #[test]
+    fn single_stdio_server_keeps_filter_flags_after_command_separator() {
+        let command = ["fixture", "--allow-tool", "literal", "--read-only-tools"];
+        let args = ["stdio://", "/mount", "--deny-tool", "write_*", "--"]
+            .into_iter()
+            .chain(command)
+            .map(OsString::from)
+            .collect::<Vec<_>>();
+        let (_, servers, _) = parse_mount(&args).unwrap();
+        let server = &servers[0];
+        assert_eq!(server.tool_filter.deny, ["write_*"]);
+        assert!(server.tool_filter.allow.is_empty());
+        assert!(!server.tool_filter.read_only);
+        assert_eq!(server.command, command);
+    }
+
+    #[test]
+    fn named_servers_use_their_own_tool_filters() {
+        let args = [
+            "/mount",
+            "--server",
+            "local",
+            "stdio://",
+            "--allow-tool",
+            "get_*",
+            "--command",
+            "fixture",
+            "--deny-tool",
+            "literal",
+            "--read-only-tools",
+            "--server",
+            "remote",
+            "https://example.test/mcp",
+            "--read-only-tools",
+            "--deny-tool",
+            "list_*",
+        ]
+        .map(OsString::from);
+        let (_, servers, _) = parse_mount(&args).unwrap();
+        let [local, remote] = servers.as_slice() else {
+            panic!("expected two servers");
+        };
+        assert_eq!(local.tool_filter.allow, ["get_*"]);
+        assert!(local.tool_filter.deny.is_empty());
+        assert!(!local.tool_filter.read_only);
+        assert_eq!(
+            local.command,
+            ["fixture", "--deny-tool", "literal", "--read-only-tools"]
+        );
+        assert!(remote.tool_filter.allow.is_empty());
+        assert_eq!(remote.tool_filter.deny, ["list_*"]);
+        assert!(remote.tool_filter.read_only);
+    }
+
+    #[test]
+    fn tool_filters_reject_missing_and_empty_patterns_and_duplicate_read_only() {
+        let base = ["https://example.test/mcp", "/mount"].map(OsString::from);
+        for flag in ["--allow-tool", "--deny-tool"] {
+            for value in [None, Some(OsString::new())] {
+                let args: Vec<_> = base
+                    .clone()
+                    .into_iter()
+                    .chain([flag.into()])
+                    .chain(value)
+                    .collect();
+                assert_eq!(
+                    parse_mount(&args).err().unwrap().to_string(),
+                    format!("{flag} requires a pattern")
+                );
+            }
+        }
+        let args = base
+            .into_iter()
+            .chain(["--read-only-tools".into(), "--read-only-tools".into()])
+            .collect::<Vec<_>>();
+        assert_eq!(
+            parse_mount(&args).err().unwrap().to_string(),
+            "duplicate --read-only-tools"
+        );
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn tool_filter_patterns_require_utf8() {
+        #[cfg(unix)]
+        let invalid = std::os::unix::ffi::OsStringExt::from_vec(vec![0xff]);
+        #[cfg(windows)]
+        let invalid = std::os::windows::ffi::OsStringExt::from_wide(&[0xd800]);
+        let args = [
+            "https://example.test/mcp".into(),
+            "/mount".into(),
+            "--allow-tool".into(),
+            invalid,
+        ];
+        assert_eq!(
+            parse_mount(&args).err().unwrap().to_string(),
+            "--allow-tool requires a pattern"
+        );
     }
 
     #[test]

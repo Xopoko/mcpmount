@@ -11,6 +11,7 @@ mod search;
 mod session;
 mod stdio;
 mod tool;
+mod tool_filter;
 mod tree;
 
 use std::borrow::Cow;

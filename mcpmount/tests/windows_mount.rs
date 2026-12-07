@@ -92,6 +92,16 @@ struct RunningMount {
 
 impl RunningMount {
     fn start(root: &Path, work: &Path, timeout: Option<&str>, fixture: &Path) -> Result<Self> {
+        Self::start_with_options(root, work, timeout, fixture, &[])
+    }
+
+    fn start_with_options(
+        root: &Path,
+        work: &Path,
+        timeout: Option<&str>,
+        fixture: &Path,
+        options: &[&str],
+    ) -> Result<Self> {
         let log = work.join("mount.log");
         let mut launch = command(ADAPTER);
         launch.arg("mount");
@@ -101,6 +111,7 @@ impl RunningMount {
         let child = launch
             .arg("stdio://")
             .arg(root)
+            .args(options)
             .args(["--", "py", "-3.11", "-X", "utf8"])
             .arg(fixture)
             .arg("--request-log")
@@ -616,4 +627,32 @@ fn mounted_filesystem() -> Result<()> {
         ensure!(!root.exists(), "{} is still mounted", root.display());
     }
     Ok(())
+}
+
+#[test]
+#[ignore = "requires a WinFsp installation"]
+fn mounted_tool_filter_hides_denied_tool() -> Result<()> {
+    shim()?;
+    let _guard = VOLUME_TEST
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let fixture = repo.join("tests/mcp_server.py");
+    let work = tempfile::tempdir()?;
+    let root = work.path().join("filtered mount");
+    let mut mount = RunningMount::start_with_options(
+        &root,
+        work.path(),
+        None,
+        &fixture,
+        &["--deny-tool", "do_stuff"],
+    )?;
+    let denied = fs::symlink_metadata(root.join("tools/do_stuff.exe"));
+    assert_eq!(denied.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+    assert!(root.join("tools/lookup.exe").is_file());
+    let output = command(root.join("search.exe"))
+        .args(["--tools", "do_stuff"])
+        .output()?;
+    assert_eq!(stdout(&output)?, "");
+    mount.stop()
 }

@@ -39,6 +39,7 @@ use crate::catalog_result::{LIST_SKILLS, RAW_CATALOG, READ_DIRECTORY};
 use crate::stdio::StdioTransport;
 #[cfg(any(windows, target_os = "macos"))]
 use crate::stdio::{RequestWrite, SkippedWrite};
+use crate::tool_filter::ToolFilter;
 use crate::tree::{
     DESCRIPTION, Entry, FRONTMATTER, Kind, MIME, NAME, Paths, Resource, Tree, add_resource,
     add_skill_file,
@@ -1022,6 +1023,7 @@ async fn read_skill_tree(
 pub(crate) async fn catalog(
     client: &Client,
     extra: &[String],
+    tool_filter: &ToolFilter,
     form: &crate::ToolForm,
     mut paths: Paths,
 ) -> Result<Tree> {
@@ -1055,7 +1057,9 @@ pub(crate) async fn catalog(
     add_skills(client, &mut paths, &skills, directory_read).await?;
     for desc in tools {
         let name = desc["name"].as_str().context("missing tool name")?;
-        paths.add_tool(name, &desc, form)?;
+        if tool_filter.includes(name, &desc) {
+            paths.add_tool(name, &desc, form)?;
+        }
     }
     Tree::build(paths)
 }
@@ -2013,6 +2017,7 @@ if mode >= 3:
             let tree = catalog(
                 service.peer(),
                 &[],
+                &ToolFilter::default(),
                 &crate::ToolForm::bash("mcpfs"),
                 Paths::default(),
             )
@@ -2043,12 +2048,56 @@ if mode >= 3:
         let tree = catalog(
             service.peer(),
             &[],
+            &ToolFilter::default(),
             &crate::ToolForm::bash("mcpfs"),
             Paths::default(),
         )
         .await
         .unwrap();
         assert!(tree.node(ROOT).unwrap().child("skills").is_some());
+        service.cancel().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn catalog_filters_tools_by_advertised_name_and_read_only_hint() {
+        let command = server_command("--modern");
+        let service = connect("stdio://", &command, None, &[]).await.unwrap();
+        let form = crate::ToolForm::bash("mcpfs");
+        for (allow, deny, read_only, expected) in [
+            (
+                &["bad/*", "look??"][..],
+                &[][..],
+                false,
+                &["bad%2Ftool", "lookup"][..],
+            ),
+            (
+                &[],
+                &["do_stuff"],
+                false,
+                &["bad%2Ftool", "fail", "lookup", "result_format", "rpc_error"],
+            ),
+            (&["r*"], &["rpc_*"], false, &["result_format"]),
+            (&[], &["r*"], true, &["fail", "lookup"]),
+        ] {
+            let filter = ToolFilter {
+                allow: allow.iter().map(|pattern| (*pattern).to_owned()).collect(),
+                deny: deny.iter().map(|pattern| (*pattern).to_owned()).collect(),
+                read_only,
+            };
+            let tree = catalog(service.peer(), &[], &filter, &form, Paths::default())
+                .await
+                .unwrap();
+            let root = tree.node(ROOT).unwrap();
+            assert!(root.child("resources").is_some());
+            assert!(root.child("skills").is_some());
+            let tools = tree.node(root.child("tools").unwrap()).unwrap();
+            let names: Vec<_> = tools
+                .children
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect();
+            assert_eq!(names, expected);
+        }
         service.cancel().await.unwrap();
     }
 
@@ -2077,6 +2126,7 @@ if mode >= 3:
         let tree = catalog(
             client,
             &[],
+            &ToolFilter::default(),
             &crate::ToolForm::bash("mcpfs"),
             Paths::default(),
         )
@@ -2629,6 +2679,7 @@ if mode >= 3:
                 let tree = catalog(
                     service.peer(),
                     &extra,
+                    &ToolFilter::default(),
                     &crate::ToolForm::bash("mcpfs"),
                     Paths::default(),
                 )
@@ -2797,6 +2848,7 @@ if mode >= 3:
                 let tree = catalog(
                     service.peer(),
                     &[],
+                    &ToolFilter::default(),
                     &crate::ToolForm::bash("mcpfs"),
                     Paths::default(),
                 )

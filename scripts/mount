@@ -2,8 +2,9 @@
 # Modified in mcpmount, a project based on openai/mcpfs.
 set -euo pipefail
 usage() {
-  echo 'usage: mount [--policy-command PROGRAM] [--request-timeout SECONDS] SERVER_URI MOUNTPOINT [--resource URI]... [--bearer-token-command PROGRAM] [-- PROGRAM ARG...]'
-  echo '       mount [--policy-command PROGRAM] [--request-timeout SECONDS] MOUNTPOINT --server NAME URI [--request-timeout SECONDS] [OPTIONS...] [--server NAME URI ...]'
+  echo 'usage: mount [--policy-command PROGRAM] [--request-timeout SECONDS] SERVER_URI MOUNTPOINT [--resource URI]... [--bearer-token-command PROGRAM] [TOOL FILTERS] [-- PROGRAM ARG...]'
+  echo '       mount [--policy-command PROGRAM] [--request-timeout SECONDS] MOUNTPOINT --server NAME URI [--request-timeout SECONDS] [OPTIONS...] [TOOL FILTERS] [--command PROGRAM ARG...] [--server NAME URI ...]'
+  echo 'Tool filters per server: [--allow-tool PATTERN]... [--deny-tool PATTERN]... [--read-only-tools]'
 }
 if (( $# == 1 )) && [[ $1 == --help || $1 == -h ]]; then
   usage
