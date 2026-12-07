@@ -494,7 +494,13 @@ fn mounted_filesystem_and_shutdown() -> Result<()> {
                     stdout(&mount.run("search", &["--tools", "do_stuff"])?)?,
                     "tools/do_stuff\n"
                 );
-                assert_eq!(mount.run("tools/fail", &["{}"])?.status.code(), Some(1));
+                let failed = mount.run("tools/fail", &["{}"])?;
+                assert_eq!(failed.status.code(), Some(1));
+                assert!(failed.stdout.is_empty());
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&failed.stderr)?["isError"],
+                    true
+                );
                 let pipeline = run_command(
                     Command::new("/bin/sh")
                         .current_dir(&mount.root)

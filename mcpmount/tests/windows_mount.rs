@@ -258,7 +258,8 @@ fn check_shells(root: &Path) -> Result<()> {
         bash(root, "./tools/fail --value error")?,
     ] {
         assert_eq!(output.status.code(), Some(1));
-        let error: Value = serde_json::from_slice(&output.stdout)?;
+        assert!(output.stdout.is_empty());
+        let error: Value = serde_json::from_slice(&output.stderr)?;
         assert_eq!(error["isError"], true);
     }
     for output in [
@@ -447,7 +448,8 @@ fn check_timeout(root: &Path, work: &Path, extended: bool) -> Result<()> {
         assert_eq!(json_output(&output)?, json!({"foo":29}));
     } else {
         assert_eq!(output.status.code(), Some(1));
-        let error: Value = serde_json::from_slice(&output.stdout)?;
+        assert!(output.stdout.is_empty());
+        let error: Value = serde_json::from_slice(&output.stderr)?;
         assert!(
             error.to_string().to_ascii_lowercase().contains("timeout"),
             "{error}"

@@ -203,5 +203,11 @@ pub fn invoke_cli(file: &Path, args: &[OsString]) -> Result<bool> {
         _ => (false, args),
     };
     let (bytes, status) = invoke(file, &mcpfs_vfs::tool_input(args)?)?;
-    write_result(&bytes, pretty, status, io::stdout().lock())
+    write_result(
+        &bytes,
+        pretty,
+        status,
+        io::stdout().lock(),
+        io::stderr().lock(),
+    )
 }

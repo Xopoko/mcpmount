@@ -188,7 +188,15 @@ impl Call {
 }
 
 /// Write a result using the common CLI format and return its success status.
-pub fn write_result(bytes: &[u8], pretty: bool, status: i32, mut out: impl Write) -> Result<bool> {
+/// A failed call writes its result to `err`, so `out` stays empty and a pipeline
+/// cannot mistake the error for data.
+pub fn write_result(
+    bytes: &[u8],
+    pretty: bool,
+    status: i32,
+    mut out: impl Write,
+    mut err: impl Write,
+) -> Result<bool> {
     if status == RUN_TEXT {
         let text: String = serde_json::from_slice(bytes).context("invalid text tool result")?;
         out.write_all(text.as_bytes())?;
@@ -202,23 +210,27 @@ pub fn write_result(bytes: &[u8], pretty: bool, status: i32, mut out: impl Write
     };
     if let (false, Some(success)) = (pretty, success) {
         // A daemon that reports status has already serialized compact JSON.
-        out.write_all(bytes)?;
-        out.write_all(b"\n")?;
-        out.flush()?;
+        let target: &mut dyn Write = if success { &mut out } else { &mut err };
+        target.write_all(bytes)?;
+        target.write_all(b"\n")?;
+        target.flush()?;
         return Ok(success);
     }
     let result: Value = serde_json::from_slice(bytes).context("invalid tool result")?;
     if success.is_none() {
         ensure!(result.is_object(), "expected a result object");
     }
+    let success =
+        success.unwrap_or_else(|| result["isError"] != true && result.get("error").is_none());
+    let target: &mut dyn Write = if success { &mut out } else { &mut err };
     if pretty {
-        serde_json::to_writer_pretty(&mut out, &result)?;
+        serde_json::to_writer_pretty(&mut *target, &result)?;
     } else {
-        serde_json::to_writer(&mut out, &result)?;
+        serde_json::to_writer(&mut *target, &result)?;
     }
-    out.write_all(b"\n")?;
-    out.flush()?;
-    Ok(success.unwrap_or_else(|| result["isError"] != true && result.get("error").is_none()))
+    target.write_all(b"\n")?;
+    target.flush()?;
+    Ok(success)
 }
 
 #[cfg(test)]
@@ -247,7 +259,7 @@ mod tests {
             (b"{}", true, RUN_SUCCEEDED),
         ] {
             let output = io::BufWriter::new(BrokenPipe);
-            let result = write_result(input, pretty, status, output).unwrap_err();
+            let result = write_result(input, pretty, status, output, io::sink()).unwrap_err();
             assert_eq!(
                 result.downcast_ref::<io::Error>().unwrap().kind(),
                 io::ErrorKind::BrokenPipe
@@ -264,17 +276,35 @@ mod tests {
         ];
         for &(pretty, expected) in cases {
             let mut output = Vec::new();
-            assert!(write_result(input, pretty, RUN_SUCCEEDED, &mut output).unwrap());
+            assert!(
+                write_result(input, pretty, RUN_SUCCEEDED, &mut output, std::io::sink()).unwrap()
+            );
             assert_eq!(output, expected);
         }
     }
 
     #[test]
-    fn compact_daemon_output_preserves_bytes_and_status() {
+    fn failed_results_go_to_err_and_leave_out_empty() {
         let input = br#"{"resultType":"complete","content":[],"isError":true}"#;
-        let mut output = Vec::new();
-        assert!(!write_result(input, false, RUN_FAILED, &mut output).unwrap());
-        assert_eq!(output.strip_suffix(b"\n"), Some(input.as_slice()));
+        let rpc_error = br#"{"error":{"message":"boom"}}"#;
+        let cases: &[(&[u8], bool, i32)] = &[
+            // Compact daemon output keeps its bytes.
+            (input, false, RUN_FAILED),
+            (input, true, RUN_FAILED),
+            // A daemon without status reports failure through the result itself.
+            (input, false, 0),
+            (rpc_error, false, 0),
+        ];
+        for &(bytes, pretty, status) in cases {
+            let (mut output, mut errors) = (Vec::new(), Vec::new());
+            assert!(!write_result(bytes, pretty, status, &mut output, &mut errors).unwrap());
+            assert!(output.is_empty());
+            let printed: Value = serde_json::from_slice(&errors).unwrap();
+            assert_eq!(printed, serde_json::from_slice::<Value>(bytes).unwrap());
+            if !pretty && status == RUN_FAILED {
+                assert_eq!(errors.strip_suffix(b"\n"), Some(bytes));
+            }
+        }
     }
 
     #[test]

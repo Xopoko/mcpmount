@@ -205,7 +205,7 @@ pub(super) fn run(args: &[OsString]) -> anyhow::Result<std::process::ExitCode> {
                         );
                     }
                     let (bytes, status) = client.invoke(&tool_input(&input)?)?;
-                    write_result(&bytes, pretty, status, &mut out)?
+                    write_result(&bytes, pretty, status, &mut out, io::stderr().lock())?
                 }
             }
         }

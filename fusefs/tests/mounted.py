@@ -19,6 +19,10 @@ def invoke(path, value, *, expected=0):
         [path, "-"], input=json.dumps(value), text=True, capture_output=True, timeout=20
     )
     assert result.returncode == expected, (result.stderr, result.stdout[:200])
+    if expected:
+        # A failed call keeps stdout empty and prints its result on stderr.
+        assert not result.stdout, result.stdout[:200]
+        return json.loads(result.stderr)
     return json.loads(result.stdout)
 
 
