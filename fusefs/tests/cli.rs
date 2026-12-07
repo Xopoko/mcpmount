@@ -13,7 +13,7 @@ fn mount_help_exits_successfully() {
         assert!(output.stderr.is_empty());
         assert!(
             String::from_utf8(output.stdout).unwrap().starts_with(
-                "mcpfs-fusefs mount [--policy-command PROGRAM] [--request-timeout SECONDS] SERVER_URI MOUNTPOINT"
+                "mcpfs-fusefs mount [--policy-command PROGRAM] [--policy-timeout SECONDS] [--request-timeout SECONDS] SERVER_URI MOUNTPOINT"
             )
         );
     }

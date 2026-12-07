@@ -8,11 +8,12 @@ use serde_json::{Map, Value};
 
 use crate::{MAX_TOOL_INPUT, helper_process};
 
-const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_REASON: usize = 512;
 
 pub(crate) struct CommandPolicy {
     program: PathBuf,
+    timeout: Duration,
     hidden_env: Arc<[String]>,
     server_names: Vec<Option<String>>,
 }
@@ -29,11 +30,13 @@ struct ToolCall<'a> {
 impl CommandPolicy {
     pub(crate) fn new(
         program: PathBuf,
+        timeout: Duration,
         hidden_env: Arc<[String]>,
         server_names: Vec<Option<String>>,
     ) -> Self {
         Self {
             program,
+            timeout,
             hidden_env,
             server_names,
         }
@@ -44,22 +47,16 @@ impl CommandPolicy {
         &self.hidden_env
     }
 
+    #[cfg(test)]
+    pub(crate) fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
     pub(crate) async fn check(
         &self,
         server: usize,
         tool: &str,
         arguments: &Map<String, Value>,
-    ) -> Result<(), String> {
-        self.check_with_timeout(server, tool, arguments, COMMAND_TIMEOUT)
-            .await
-    }
-
-    async fn check_with_timeout(
-        &self,
-        server: usize,
-        tool: &str,
-        arguments: &Map<String, Value>,
-        timeout: Duration,
     ) -> Result<(), String> {
         let call = ToolCall {
             version: 1,
@@ -72,15 +69,20 @@ impl CommandPolicy {
         serde_json::to_writer(&mut input, &call)
             .map_err(|error| format!("encoding policy input: {error}"))?;
         input.write_all(b"\n").map_err(|error| error.to_string())?;
-        let output = helper_process::run(&self.program, Some(&input.0), &self.hidden_env, timeout)
-            .await
-            .map_err(|error| {
-                if error.kind() == io::ErrorKind::TimedOut {
-                    "policy command timed out".into()
-                } else {
-                    format!("policy command failed: {error}")
-                }
-            })?;
+        let output = helper_process::run(
+            &self.program,
+            Some(&input.0),
+            &self.hidden_env,
+            self.timeout,
+        )
+        .await
+        .map_err(|error| {
+            if error.kind() == io::ErrorKind::TimedOut {
+                "policy command timed out".into()
+            } else {
+                format!("policy command failed: {error}")
+            }
+        })?;
         if output.status.success() {
             return Ok(());
         }
@@ -133,26 +135,15 @@ mod tests {
     use crate::helper_process::python_helper;
 
     fn policy(program: PathBuf) -> CommandPolicy {
-        CommandPolicy::new(program, Arc::default(), vec![None])
+        CommandPolicy::new(program, DEFAULT_COMMAND_TIMEOUT, Arc::default(), vec![None])
     }
 
     #[tokio::test]
-    async fn policy_fails_closed_on_timeout_bad_program_and_partial_input() {
+    async fn policy_fails_closed_on_bad_program_and_partial_input() {
         let dir = tempfile::tempdir().unwrap();
         let missing = policy(dir.path().join("missing"));
         let error = missing.check(0, "test", &Map::new()).await.unwrap_err();
         assert!(error.contains("policy command failed"), "{error}");
-
-        let slow_dir = tempfile::tempdir().unwrap();
-        let slow = policy(python_helper(
-            slow_dir.path(),
-            "import time\ntime.sleep(30)\n",
-        ));
-        let error = slow
-            .check_with_timeout(0, "test", &Map::new(), Duration::from_millis(150))
-            .await
-            .unwrap_err();
-        assert_eq!(error, "policy command timed out");
 
         let partial_dir = tempfile::tempdir().unwrap();
         let partial = policy(python_helper(
@@ -167,5 +158,25 @@ mod tests {
         arguments.insert("data".into(), Value::String("x".repeat(MAX_TOOL_INPUT)));
         let error = partial.check(0, "test", &arguments).await.unwrap_err();
         assert!(error.contains("exceeds the tool argument limit"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn policy_uses_its_configured_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = python_helper(
+            dir.path(),
+            "import sys, time\nsys.stdin.readline()\ntime.sleep(0.25)\n",
+        );
+        let short = CommandPolicy::new(
+            program.clone(),
+            Duration::from_millis(100),
+            Arc::default(),
+            vec![None],
+        );
+        let error = short.check(0, "test", &Map::new()).await.unwrap_err();
+        assert_eq!(error, "policy command timed out");
+
+        let long = CommandPolicy::new(program, Duration::from_secs(20), Arc::default(), vec![None]);
+        long.check(0, "test", &Map::new()).await.unwrap();
     }
 }

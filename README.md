@@ -199,7 +199,9 @@ For each call the program receives one line of JSON on stdin and no arguments:
 {"version":1,"event":"tools/call","server":"docs","tool":"search_openai_docs","arguments":{"query":"streaming"}}
 ```
 
-`server` is `null` in the single-server form. Exit status 0 within 5 seconds allows the call. Any other status, a timeout or a failure to start the program blocks it, and the server never receives the request. The tool then fails with `denied by policy:` and the first line of the program's stdout, up to 512 characters. The program does not see `MCPFS_BEARER_TOKEN` or the variables named by `--bearer-token-env`, and its stderr is discarded. Cancelling the tool call stops the program.
+`server` is `null` in the single-server form. Exit status 0 before the time limit allows the call. The default is 5 seconds. Add `--policy-timeout SECONDS` with `--policy-command` directly after `mount` to allow more time, for example when the program asks a person to approve the call. The value can be fractional and must be positive and at most 300 seconds.
+
+Any other status, a timeout or a failure to start the program blocks the call, and the server never receives the request. The tool then fails with `denied by policy:` and the first line of the program's stdout, up to 512 characters. The program does not see `MCPFS_BEARER_TOKEN` or the variables named by `--bearer-token-env`, and its stderr is discarded. Cancelling the tool call stops the program.
 
 ### Tool filters
 
@@ -417,7 +419,7 @@ Shared code, which also changes Linux:
 - The HTTP transport matches the JSON and SSE media types of a response exactly and case-insensitively, with parameters allowed. From [openai/mcpfs#14](https://github.com/openai/mcpfs/pull/14).
 - A `nextCursor` that is neither a string nor null fails the listing instead of ending it. From [openai/mcpfs#18](https://github.com/openai/mcpfs/pull/18).
 - `--bearer-token-command PROGRAM` gets an HTTP server's bearer token from a program, keeps it until it expires and renews it after an HTTP 401, as described in [Bearer token command](#bearer-token-command). From [openai/mcpfs#26](https://github.com/openai/mcpfs/pull/26).
-- `--policy-command PROGRAM` lets a program allow or block each tool call, as described in [Tool call policy](#tool-call-policy). From [openai/mcpfs#25](https://github.com/openai/mcpfs/pull/25).
+- `--policy-command PROGRAM` lets a program allow or block each tool call, as described in [Tool call policy](#tool-call-policy). Use `--policy-timeout SECONDS` to change the 5-second limit. The policy command comes from [openai/mcpfs#25](https://github.com/openai/mcpfs/pull/25).
 - Per-server [tool filters](#tool-filters) control which tools appear on the mount.
 - A tool error or protocol error prints its result to stderr instead of stdout, so a filter such as `jq` or `grep` in a pipeline never takes it for data. The exit status stays 1.
 - The single-server form rejects `stdio://` without `-- PROGRAM` and a `--` after an HTTP URI, as the named form does. From [openai/mcpfs#17](https://github.com/openai/mcpfs/pull/17).

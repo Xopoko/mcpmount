@@ -2,8 +2,8 @@
 # Modified in mcpmount, a project based on openai/mcpfs.
 set -euo pipefail
 usage() {
-  echo 'usage: mount [--policy-command PROGRAM] [--request-timeout SECONDS] SERVER_URI MOUNTPOINT [--resource URI]... [--bearer-token-command PROGRAM] [TOOL FILTERS] [-- PROGRAM ARG...]'
-  echo '       mount [--policy-command PROGRAM] [--request-timeout SECONDS] MOUNTPOINT --server NAME URI [--request-timeout SECONDS] [OPTIONS...] [TOOL FILTERS] [--command PROGRAM ARG...] [--server NAME URI ...]'
+  echo 'usage: mount [--policy-command PROGRAM] [--policy-timeout SECONDS] [--request-timeout SECONDS] SERVER_URI MOUNTPOINT [--resource URI]... [--bearer-token-command PROGRAM] [TOOL FILTERS] [-- PROGRAM ARG...]'
+  echo '       mount [--policy-command PROGRAM] [--policy-timeout SECONDS] [--request-timeout SECONDS] MOUNTPOINT --server NAME URI [--request-timeout SECONDS] [OPTIONS...] [TOOL FILTERS] [--command PROGRAM ARG...] [--server NAME URI ...]'
   echo 'Tool filters per server: [--allow-tool PATTERN]... [--deny-tool PATTERN]... [--read-only-tools]'
 }
 if (( $# == 1 )) && [[ $1 == --help || $1 == -h ]]; then
@@ -15,7 +15,7 @@ fi
 # followed by x so that command substitution keeps trailing newlines in the path.
 mountpoint() {
   while [[ ${2-} != --server && ! ( ${2-} == --request-timeout && ${4-} == --server ) &&
-           ( ${1-} == --request-timeout || ${1-} == --policy-command ) ]]; do
+           ( ${1-} == --request-timeout || ${1-} == --policy-command || ${1-} == --policy-timeout ) ]]; do
     (( $# >= 2 )) || return 1
     shift 2
   done

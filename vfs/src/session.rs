@@ -23,7 +23,7 @@ pub struct Server {
     request_timeout: Option<Duration>,
     token_command: Option<PathBuf>,
     command: Vec<OsString>,
-    policy_command: Option<PathBuf>,
+    policy_command: Option<(PathBuf, Duration)>,
 }
 
 impl Server {
@@ -193,14 +193,15 @@ fn token_environment(servers: &[Server]) -> Arc<[String]> {
 }
 
 pub(crate) fn command_policy(servers: &[Server]) -> Option<policy::CommandPolicy> {
-    // The program applies to the whole mount. The parser stores it once to
+    // The policy applies to the whole mount. The parser stores it once to
     // preserve parse_mount's existing return type and adapter call sites.
-    let program = servers
+    let (program, timeout) = servers
         .iter()
-        .find_map(|server| server.policy_command.clone())?;
+        .find_map(|server| server.policy_command.as_ref())?;
     let server_names = servers.iter().map(|server| server.name.clone()).collect();
     Some(policy::CommandPolicy::new(
-        program,
+        program.clone(),
+        *timeout,
         token_environment(servers),
         server_names,
     ))
@@ -232,6 +233,7 @@ fn leading_options<'a>(
     mut args: &'a [OsString],
     timeout: &mut Option<Duration>,
     policy: &mut Option<PathBuf>,
+    policy_timeout: &mut Option<Duration>,
 ) -> Result<&'a [OsString]> {
     // In the legacy named form the first token is a mountpoint, even if it
     // spells an option. In the single-server form the second token is positional.
@@ -251,6 +253,24 @@ fn leading_options<'a>(
                 *policy = Some(program.into());
                 args = tail;
             }
+            [flag, ..] if flag == "--policy-timeout" => {
+                const INVALID_TIMEOUT: &str =
+                    "--policy-timeout requires positive seconds up to 300";
+                ensure!(policy_timeout.is_none(), "duplicate --policy-timeout");
+                let [_, seconds, tail @ ..] = args else {
+                    bail!(INVALID_TIMEOUT);
+                };
+                *policy_timeout = Some(
+                    seconds
+                        .to_str()
+                        .and_then(|seconds| seconds.parse::<f64>().ok())
+                        .filter(|&seconds| seconds <= 300.0)
+                        .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
+                        .filter(|seconds| !seconds.is_zero())
+                        .context(INVALID_TIMEOUT)?,
+                );
+                args = tail;
+            }
             _ => break,
         }
     }
@@ -263,7 +283,18 @@ fn leading_options<'a>(
 pub fn parse_mount(args: &[OsString]) -> Result<(&Path, Vec<Server>, Duration)> {
     let mut timeout = None;
     let mut policy = None;
-    let args = leading_options(args, &mut timeout, &mut policy)?;
+    let mut policy_timeout = None;
+    let args = leading_options(args, &mut timeout, &mut policy, &mut policy_timeout)?;
+    ensure!(
+        policy_timeout.is_none() || policy.is_some(),
+        "--policy-timeout requires --policy-command"
+    );
+    let policy = policy.map(|program| {
+        (
+            program,
+            policy_timeout.unwrap_or(policy::DEFAULT_COMMAND_TIMEOUT),
+        )
+    });
     let [first, options @ ..] = args else {
         bail!("expected MCP server options");
     };
@@ -794,8 +825,15 @@ mod tests {
             assert_eq!(mount, Path::new("/mnt"));
             assert_eq!(timeout, Duration::from_millis(500));
             assert_eq!(
-                servers[0].policy_command.as_deref(),
-                Some(Path::new(policy[1]))
+                servers[0]
+                    .policy_command
+                    .as_ref()
+                    .map(|(path, _)| path.as_path()),
+                Some(Path::new(policy[1])),
+            );
+            assert_eq!(
+                command_policy(&servers).unwrap().timeout(),
+                Duration::from_secs(5)
             );
         }
         for invalid in [
@@ -812,11 +850,97 @@ mod tests {
             let args: Vec<_> = invalid.iter().map(OsString::from).collect();
             assert!(parse_mount(&args).is_err());
         }
-        let legacy =
-            ["--policy-command", "--server", "a", "https://example.test"].map(OsString::from);
-        let (mount, servers, _) = parse_mount(&legacy).unwrap();
-        assert_eq!(mount, Path::new("--policy-command"));
-        assert!(command_policy(&servers).is_none());
+    }
+
+    #[test]
+    fn leading_policy_timeout_reaches_the_policy_in_both_mount_forms() {
+        let policy = ["--policy-command", "check"];
+        let request_timeout = ["--request-timeout", "0.5"];
+        for (mount_args, seconds, expected) in [
+            (
+                &["https://example.test", "/mnt"][..],
+                "30.25",
+                Duration::from_millis(30_250),
+            ),
+            (
+                &["/mnt", "--server", "a", "https://example.test"][..],
+                "300",
+                Duration::from_secs(300),
+            ),
+        ] {
+            let policy_timeout = ["--policy-timeout", seconds];
+            for leading in [
+                [policy_timeout, policy, request_timeout],
+                [policy_timeout, request_timeout, policy],
+                [policy, policy_timeout, request_timeout],
+                [policy, request_timeout, policy_timeout],
+                [request_timeout, policy_timeout, policy],
+                [request_timeout, policy, policy_timeout],
+            ] {
+                let args: Vec<_> = leading
+                    .into_iter()
+                    .flatten()
+                    .chain(mount_args.iter().copied())
+                    .map(OsString::from)
+                    .collect();
+                let (mount, servers, timeout) = parse_mount(&args).unwrap();
+                assert_eq!(mount, Path::new("/mnt"));
+                assert_eq!(timeout, Duration::from_millis(500));
+                assert_eq!(command_policy(&servers).unwrap().timeout(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn policy_timeout_rejects_missing_or_invalid_seconds() {
+        for value in [
+            None,
+            Some("bad"),
+            Some("0"),
+            Some("-1"),
+            Some("300.01"),
+            Some("NaN"),
+            Some("inf"),
+        ] {
+            let args: Vec<_> = ["--policy-command", "check", "--policy-timeout"]
+                .into_iter()
+                .chain(value)
+                .map(OsString::from)
+                .collect();
+            assert_eq!(
+                parse_mount(&args).err().unwrap().to_string(),
+                "--policy-timeout requires positive seconds up to 300",
+            );
+        }
+    }
+
+    #[test]
+    fn policy_timeout_requires_a_command_and_can_only_be_set_once() {
+        for (leading, expected) in [
+            (
+                &["--policy-timeout", "10"][..],
+                "--policy-timeout requires --policy-command",
+            ),
+            (
+                &[
+                    "--policy-timeout",
+                    "10",
+                    "--policy-command",
+                    "check",
+                    "--policy-timeout",
+                    "20",
+                ][..],
+                "duplicate --policy-timeout",
+            ),
+        ] {
+            let args: Vec<_> = leading
+                .iter()
+                .copied()
+                .chain(["https://example.test", "/mnt"])
+                .map(OsString::from)
+                .collect();
+            assert_eq!(parse_mount(&args).err().unwrap().to_string(), expected);
+        }
     }
 
     #[test]
@@ -848,20 +972,24 @@ mod tests {
     }
 
     #[test]
-    fn legacy_named_mountpoint_can_spell_policy_command_before_timeout() {
-        let args = [
-            "--policy-command",
-            "--request-timeout",
-            "2",
-            "--server",
-            "a",
-            "https://example.test",
-        ]
-        .map(OsString::from);
-        let (mount, servers, timeout) = parse_mount(&args).unwrap();
-        assert_eq!(mount, Path::new("--policy-command"));
-        assert_eq!(timeout, Duration::from_secs(2));
-        assert!(command_policy(&servers).is_none());
+    fn legacy_named_mountpoint_can_spell_a_policy_flag() {
+        for mountpoint in ["--policy-command", "--policy-timeout"] {
+            for (request_options, expected) in [
+                (&[][..], DEFAULT_REQUEST_TIMEOUT),
+                (&["--request-timeout", "2"][..], Duration::from_secs(2)),
+            ] {
+                let args: Vec<_> = [mountpoint]
+                    .into_iter()
+                    .chain(request_options.iter().copied())
+                    .chain(["--server", "a", "https://example.test"])
+                    .map(OsString::from)
+                    .collect();
+                let (mount, servers, timeout) = parse_mount(&args).unwrap();
+                assert_eq!(mount, Path::new(mountpoint));
+                assert_eq!(timeout, expected);
+                assert!(command_policy(&servers).is_none());
+            }
+        }
     }
 
     #[test]
